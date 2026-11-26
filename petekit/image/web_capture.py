@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+import inspect
 import subprocess
 import tempfile
 import time as time_mod
@@ -34,7 +35,7 @@ class WebCapture(ImageBufferManager, AgenticObject):
         return self._temp_dir
 
     @tool(description="Capture a screenshot of a web page using headless Chrome and store it in an image buffer. Pass width and height to override the default 1280x800 viewport size (useful for testing responsive layouts).")
-    def web_snapshot(self, url: str, width: int = 1280, height: int = 800, timeout: int = 30) -> str:
+    async def web_snapshot(self, url: str, width: int = 1280, height: int = 800, timeout: int = 30) -> str:
         """Capture a screenshot of a web page and store it in an image buffer."""
         if not url.startswith(("http://", "https://")):
             return "Error: URL must start with http:// or https://."
@@ -66,7 +67,12 @@ class WebCapture(ImageBufferManager, AgenticObject):
             if image_array is None:
                 return f"Error: failed to read screenshot for '{url}'."
             buffer_name = f"image:snapshot:{url}"
-            self._store_np_buffer(buffer_name, image_array)
+
+            # Store the image -- the store may be a coroutine depending on the manager in charge.
+            result = self._store_np_buffer(buffer_name, image_array)
+            if inspect.iscoroutine(result):
+                await result
+
             return f"Stored screenshot for '{url}' in image buffer '{buffer_name}'. Use read_np_buffer to view it."
         except subprocess.TimeoutExpired:
             return f"Error: Screenshot timed out after {timeout} seconds."
@@ -91,5 +97,10 @@ class WebCapture(ImageBufferManager, AgenticObject):
         if arr is None or arr.size == 0:
             return f"Error: failed to decode image from '{url}'."
         buffer_name = f"image:url:{url}"
-        self._store_np_buffer(buffer_name, arr)
+
+        # Store the image -- the store may be a coroutine depending on the manager in charge.
+        result = self._store_np_buffer(buffer_name, arr)
+        if inspect.iscoroutine(result):
+            await result
+
         return f"Loaded image from '{url}' ({arr.shape[1]}x{arr.shape[0]}) into buffer '{buffer_name}'. Use read_np_buffer to view it."

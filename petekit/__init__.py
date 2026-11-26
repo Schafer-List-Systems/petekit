@@ -28,6 +28,8 @@ from petekit.reflection import SelfReflector
 from petekit.function import FunctionCaller, FunctionCompiler, FunctionManager, MCPClient
 from petekit.connectivity import Dashboarder, IMAPer, Mailer
 from petekit.productivity import AgentWhisperer, RAGer, WhisperRAGer
+from petekit.numpy_buffer_manager import NumPyBufferManager
+from petekit.numpy_meta_buffer_manager import NumPyMetaBufferManager
 
 __all__ = [
     "AgentWhisperer",
@@ -62,4 +64,6 @@ __all__ = [
     "RAGer",
     "MCPClient",
     "WhisperRAGer",
+    "NumPyBufferManager",
+    "NumPyMetaBufferManager",
 ]

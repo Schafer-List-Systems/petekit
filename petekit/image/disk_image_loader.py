@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 from pathlib import Path
 
 import cv2
@@ -20,7 +22,7 @@ class DiskImageLoader(ImageBufferManager, AgenticObject):
     _SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".tif", ".webp", ".gif"}
 
     @tool(description="Load an image file from disk into the ImageBufferManager as a named buffer. Pass the full path to the image file. The image is stored under the given buffer name.")
-    def load_image(self, path: str, buffer_name: str) -> str:
+    async def load_image(self, path: str, buffer_name: str) -> str:
         p = Path(path)
         if not p.exists():
             return f"Error: file not found: {path}"
@@ -29,7 +31,12 @@ class DiskImageLoader(ImageBufferManager, AgenticObject):
         array = cv2.imread(str(p))
         if array is None or array.size == 0:
             return f"Error: failed to read image from {path}."
-        self._store_np_buffer(buffer_name, array)
+
+        # Store the image -- the store may be a coroutine depending on the manager in charge.
+        result = self._store_np_buffer(buffer_name, array)
+        if inspect.iscoroutine(result):
+            await result
+
         return f"OK: loaded '{path}' ({array.shape[1]}x{array.shape[0]}) into buffer '{buffer_name}'."
 
     @tool(description="Save a named image buffer from the ImageBufferManager to a disk file. Pass the buffer name and the full destination path. Overwrites the file if it exists.")

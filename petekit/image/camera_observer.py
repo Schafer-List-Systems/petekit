@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import cv2
+import inspect
 from typing import Any
 
 from peteos import AgenticObject
@@ -81,7 +82,7 @@ class CameraObserver(ImageBufferManager, AgenticObject):
         return "OK: Camera closed."
 
     @tool(description="Capture a single image from the open camera and store it in the ImageBufferManager. Pass buffer_name to override the default name 'image:camera:<id>'.")
-    def grab_image(self, buffer_name: str | None = None) -> str:
+    async def grab_image(self, buffer_name: str | None = None) -> str:
         if self._active_camera_id is None:
             return "ERROR: No camera is open."
 
@@ -92,6 +93,10 @@ class CameraObserver(ImageBufferManager, AgenticObject):
         frame = self._resize_if_needed(frame)
 
         name = buffer_name if buffer_name is not None else f"image:camera:{self._active_camera_id}"
-        self._store_np_buffer(name, frame)
+
+        # Store the frame -- the store may be a coroutine depending on the manager in charge.
+        result = self._store_np_buffer(name, frame)
+        if inspect.iscoroutine(result):
+            await result
 
         return f"OK: Image captured ({frame.shape[1]}x{frame.shape[0]}), stored as '{name}'."
