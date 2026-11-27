@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 import time
+import uuid
+
 import pytest
 
+from peteos.engine import Runner
+
 from petekit import BufferManager
-from petekit.text.buffer_manager import Buffer, BufferEntry, _cluster_lines_to_ranges, _NO_BUFFER_, HookPoint, PatternHook, HookPointRegistry
+from petekit.text.buffer_manager import Buffer, BufferEntry, _cluster_lines_to_ranges, _NO_BUFFER_, HookPoint, PatternHook, HookPointRegistry, _STATUS_BUFFER, _diff_buffer_name, _restore_create_buffers
 
 
 @pytest.fixture
@@ -15,7 +21,10 @@ async def bm(tmp_path, monkeypatch):
     from petekit.text import buffer_manager as bm_module
     monkeypatch.setattr(bm_module, "_persist_buffer", lambda *a, **kw: None)
     bm_instance = BufferManager()
-    return bm_instance
+    yield bm_instance
+    # The Watchdog starts an observer thread with an inotify instance at
+    # construction -- stop it or every test leaks one until the limit hits.
+    bm_instance._watchdog.stop()
 
 
 class TestBufferManagerBasics:
@@ -68,7 +77,9 @@ class TestBufferManagerBasics:
         listing_raw = await bm.read_buffer("system:status:buffers", raw=True)
         assert '"name": "a"' in listing_raw
         assert '"name": "b"' in listing_raw
-        assert '"name": "system:status:buffers"' in listing_raw
+        # The listing excludes the registry buffer itself -- the refresh hook
+        # never recurses on system:status:buffers.
+        assert '"name": "system:status:buffers"' not in listing_raw
 
 
 class TestEditBufferTimestampSemantics:
@@ -213,15 +224,31 @@ class TestEditBufferReturnValues:
 
 
 class TestDiffBuffers:
-    async def test_diff_stores_entry_with_new_timestamp(self, bm):
+    async def test_diff_stores_pointer_buffer_for_agent_context(self, bm, monkeypatch):
+        # The diff lands in a pointer buffer only when the return flows into the
+        # agent context AND the diff exceeds the chunk threshold -- a Python
+        # caller receives the diff directly regardless of size.
+        monkeypatch.setattr(Runner, "returns_to_context", lambda: True)
+        lines_a = [f"line {i}" for i in range(600)]
+        lines_b = [f"line {i} changed" for i in range(600)]
+        await bm.create_buffer("a", text="\n".join(lines_a))
+        await bm.create_buffer("b", text="\n".join(lines_b))
+        result = await bm.diff_buffers("a", "b")
+        assert result["ok"]
+        assert result["buffer"] == "diff:a→b"
+        # Read a bounded range -- the full diff exceeds the read chunk threshold.
+        # The additions start after the 600 deletions and the 3 header lines.
+        diff_content = await bm.read_buffer("diff:a→b", start=603, end=606, raw=True, show_line_numbers=False)
+        assert "+line 0 changed" in diff_content
+        assert "+line 1 changed" in diff_content
+
+    async def test_diff_returns_directly_for_python_callers(self, bm):
         await bm.create_buffer("a", text="x\ny")
         await bm.create_buffer("b", text="x\nz")
         result = await bm.diff_buffers("a", "b")
         assert result["ok"]
-        assert result["buffer"] == "diff:a→b"
-        diff_content = await bm.read_buffer("diff:a→b", raw=True)
-        assert "-y" in diff_content
-        assert "+z" in diff_content
+        assert "-y" in result["diff"]
+        assert "+z" in result["diff"]
 
     async def test_diff_identical_buffers(self, bm):
         await bm.create_buffer("a", text="x\ny")
@@ -229,6 +256,11 @@ class TestDiffBuffers:
         result = await bm.diff_buffers("a", "b")
         assert result["ok"]
         assert result["identical"]
+
+    async def test_diff_missing_buffer_rejected(self, bm):
+        await bm.create_buffer("a", text="x")
+        result = await bm.diff_buffers("a", "missing")
+        assert not result["ok"]
 
 
 class TestEditBufferShowTimestamps:
@@ -504,7 +536,9 @@ class TestPatchBuffer:
         result = await bm.patch_buffer("test", patch)
         assert result["ok"]
         content = await bm.read_buffer("test", raw=True, show_line_numbers=False)
-        assert content == "line0\nbar\nline2"
+        # The buffer was created with a trailing newline -- the empty in-progress
+        # line survives the patch, so the read keeps the trailing newline.
+        assert content == "line0\nbar\nline2\n"
 
     async def test_patch_buffer_insertion(self, bm):
         await bm.create_buffer("test", text="line0\nline1\n")
@@ -578,7 +612,7 @@ class TestPatchBuffer:
         result = await bm.patch_buffer("test", patch)
         assert result["ok"]
         content = await bm.read_buffer("test", raw=True, show_line_numbers=False)
-        assert content == "line0\nbar\nline2"
+        assert content == "line0\nbar\nline2\n"
 
 
 class TestBufferHookSystem:
@@ -845,3 +879,307 @@ class TestReadHooks:
         result = await bm.grep_buffer("test", "A")
         assert result["ok"]
         assert result["count"] == 2  # original grep result, not modified
+
+
+# --------------------------------------------------------------------------------------------------
+# Write semantics
+# --------------------------------------------------------------------------------------------------
+
+
+class TestWriteBufferSemantics:
+    async def test_append_continues_last_line(self, bm):
+        await bm.create_buffer("notes", text="alpha\nbeta")
+        await bm.write_buffer("notes", "X\nY")
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "alpha\nbetaX\nY"
+
+    async def test_trailing_newline_starts_new_empty_line(self, bm):
+        await bm.create_buffer("notes", text="alpha")
+        await bm.write_buffer("notes", "beta\n")
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "alphabeta\n"
+
+    async def test_insert_at_position(self, bm):
+        await bm.create_buffer("notes", text="one\ntwo\nthree")
+        await bm.write_buffer("notes", "1.5", pos=1)
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "one\n1.5two\nthree"
+
+    async def test_negative_position_is_relative_to_end(self, bm):
+        # pos=-1 resolves to the last line's index -- the write inserts before it
+        # and merges into it, so the text lands at the front of the last line.
+        await bm.create_buffer("notes", text="one\ntwo\nthree")
+        await bm.write_buffer("notes", "X", pos=-1)
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "one\ntwo\nXthree"
+
+    async def test_empty_write_bumps_modified_at_only(self, bm):
+        await bm.create_buffer("notes", text="content")
+        before = bm.get_buffer("notes").modified_at
+        result = await bm.write_buffer("notes", "")
+        assert result["ok"]
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "content"
+        assert bm.get_buffer("notes").modified_at > before
+
+    async def test_out_of_range_position_rejected(self, bm):
+        await bm.create_buffer("notes", text="a")
+        result = await bm.write_buffer("notes", "x", pos=5)
+        assert not result["ok"]
+
+    async def test_non_numeric_position_rejected(self, bm):
+        await bm.create_buffer("notes", text="a")
+        result = await bm.write_buffer("notes", "x", pos="abc")
+        assert not result["ok"]
+
+    async def test_before_update_hook_inspects_proposed_state(self, bm):
+        await bm.create_buffer("notes", text="hello")
+        seen = {}
+
+        def guard(bm, old_buf, new_buf, args):
+            seen["proposed"] = new_buf.get_text()
+            seen["op"] = args.get("_op")
+            return "writes blocked"
+
+        # apply_to_existing is required -- the buffer already exists, and pattern
+        # hooks mirror into buffers only at creation time.
+        bm.register_buffer_pattern_hook(HookPoint.BEFORE_UPDATE_BUFFER, "guard", ".*", guard, apply_to_existing=True)
+        result = await bm.write_buffer("notes", "new content")
+        assert result["error"] == "writes blocked"
+        # The hook saw the proposed state before the write was committed.
+        assert seen["proposed"] == "hellonew content"
+        assert seen["op"] == "write_buffer"
+        assert bm.get_buffer("notes").get_text() == "hello"
+
+
+# --------------------------------------------------------------------------------------------------
+# Context protection: the caller decides what the return value is worth
+# --------------------------------------------------------------------------------------------------
+
+
+class TestReadContextProtection:
+    async def test_python_caller_gets_full_content_beyond_threshold(self, bm):
+        # Programmatic callers have no context window -- size limits do not apply.
+        await bm.create_buffer("big", text="\n".join(["x" * 100] * 100))
+        result = await bm.read_buffer("big")
+        assert result["ok"]
+        assert result["lines"] == 100
+        assert len(result["content"]) > BufferManager._MAX_CHUNK_CHARS
+
+    async def test_python_caller_does_not_mark_entries_seen(self, bm):
+        await bm.create_buffer("notes", text="a\nb")
+        await bm.read_buffer("notes")
+        assert all(e.agent_at is None for e in bm.get_buffer("notes").lines)
+
+    async def test_agent_context_gets_oversize_hint(self, bm, monkeypatch):
+        monkeypatch.setattr(Runner, "returns_to_context", lambda: True)
+        await bm.create_buffer("big", text="\n".join(["x" * 100] * 100))
+        result = await bm.read_buffer("big")
+        assert not result["ok"]
+        assert "exceeds" in result["error"]
+        assert "Bucket distribution" in result["error"]
+
+    async def test_agent_context_marks_entries_seen(self, bm, monkeypatch):
+        monkeypatch.setattr(Runner, "returns_to_context", lambda: True)
+        await bm.create_buffer("notes", text="a\nb\nc")
+
+        buf = bm.get_buffer("notes")
+        await bm.read_buffer("notes", start=1, end=2)
+        assert buf.lines[0].agent_at is None
+        assert buf.lines[1].agent_at is not None
+        assert buf.lines[2].agent_at is None
+
+
+class TestGrepContextProtection:
+    async def test_python_caller_gets_unclustered_matches(self, bm):
+        await bm.create_buffer("log", text="\n".join(f"line {i}" for i in range(20)))
+        result = await bm.grep_buffer("log", r"line 1[0-9]")
+        assert result["matches"] == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    async def test_agent_context_gets_clustered_matches(self, bm, monkeypatch):
+        monkeypatch.setattr(Runner, "returns_to_context", lambda: True)
+        await bm.create_buffer("log", text="\n".join(f"line {i}" for i in range(20)))
+        result = await bm.grep_buffer("log", r"line 1[0-9]")
+        # Ten adjacent matches cluster into the five largest-gap ranges -- with
+        # zero gaps everywhere, the leftmost neighbors merge first.
+        assert result["matches"] == [
+            {"start": 10, "end": 15, "match_count": 6},
+            {"start": 16, "end": 16, "match_count": 1},
+            {"start": 17, "end": 17, "match_count": 1},
+            {"start": 18, "end": 18, "match_count": 1},
+            {"start": 19, "end": 19, "match_count": 1},
+        ]
+
+
+# --------------------------------------------------------------------------------------------------
+# copy_buffer
+# --------------------------------------------------------------------------------------------------
+
+
+class TestCopyBuffer:
+    async def test_copy_copies_content_by_value(self, bm):
+        await bm.create_buffer("src", text="a\nb")
+        result = await bm.copy_buffer("src", "dst")
+        assert result["ok"]
+        assert await bm.read_buffer("dst", raw=True, show_line_numbers=False) == "a\nb"
+
+        # Writing the copy must not affect the source.
+        await bm.write_buffer("dst", "c")
+        assert await bm.read_buffer("src", raw=True, show_line_numbers=False) == "a\nb"
+
+    async def test_copy_missing_source_rejected(self, bm):
+        result = await bm.copy_buffer("missing", "dst")
+        assert not result["ok"]
+
+    async def test_copy_onto_existing_target_rejected_without_overwrite(self, bm):
+        await bm.create_buffer("src", text="a")
+        await bm.create_buffer("dst", text="b")
+        result = await bm.copy_buffer("src", "dst")
+        assert not result["ok"]
+        assert await bm.read_buffer("dst", raw=True, show_line_numbers=False) == "b"
+
+
+# --------------------------------------------------------------------------------------------------
+# patch_buffer hook gate
+# --------------------------------------------------------------------------------------------------
+
+
+class TestPatchBufferHookGate:
+    async def test_patch_gates_through_before_update_hooks(self, bm):
+        await bm.create_buffer("notes", text="alpha\nbeta\ngamma")
+
+        def guard(bm, old_buf, new_buf, args):
+            return "patches blocked"
+
+        bm.get_buffer("notes").register_hook(HookPoint.BEFORE_UPDATE_BUFFER, "guard", guard)
+        patch = "--- notes\n+++ notes\n@@ -1,1 +1,1 @@\n-alpha\n+ALPHA\n"
+        result = await bm.patch_buffer("notes", patch)
+        assert not result["ok"]
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "alpha\nbeta\ngamma"
+
+
+# --------------------------------------------------------------------------------------------------
+# Persistence -- uses a manager with REAL persistence and a unique instance dir
+# --------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def bmr():
+    """A BufferManager with real persistence and a unique instance dir."""
+    manager = BufferManager(name=f"test-bm-{uuid.uuid4().hex[:8]}")
+    yield manager
+    manager._watchdog.stop()
+    shutil.rmtree(manager.instance_dir, ignore_errors=True)
+
+
+class TestPersistence:
+    async def test_create_persists_content_and_manifest(self, bmr):
+        await bmr.create_buffer("persisted", text="hello\nworld")
+        content_path = bmr.instance_dir / "buffer_manager" / "persisted"
+        assert content_path.read_text() == "hello\nworld"
+
+        manifest = json.loads((bmr.instance_dir / "buffer_manager.json").read_text())
+        assert "persisted" in manifest
+        assert manifest["persisted"]["line_count"] == 2
+
+    async def test_write_updates_persisted_content(self, bmr):
+        await bmr.create_buffer("persisted", text="hello")
+        await bmr.write_buffer("persisted", "world")
+        content_path = bmr.instance_dir / "buffer_manager" / "persisted"
+        assert content_path.read_text() == "helloworld"
+
+    async def test_drop_removes_persisted_content(self, bmr):
+        await bmr.create_buffer("persisted", text="hello")
+        await bmr.drop_buffer("persisted")
+        assert not (bmr.instance_dir / "buffer_manager" / "persisted").exists()
+        manifest = json.loads((bmr.instance_dir / "buffer_manager.json").read_text())
+        assert "persisted" not in manifest
+
+
+class TestRestoreHook:
+    @pytest.fixture
+    def no_watchdog_watches(self, monkeypatch):
+        """Stub out the watchdog wiring -- the restore logic under test must not
+        depend on the machine's inotify budget."""
+
+        async def _noop_watch(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr(
+            "peteos.utils.watchdog.Watchdog.watch", _noop_watch
+        )
+
+    async def test_restore_recreates_buffers_with_timestamps(self, bmr, no_watchdog_watches):
+        await bmr.create_buffer("first", text="one\ntwo")
+        time.sleep(0.01)
+        await bmr.create_buffer("second", text="three")
+        await bmr.write_buffer("second", "four")
+
+        original_first = bmr.get_buffer("first")
+        original_second = bmr.get_buffer("second")
+
+        # A fresh manager over the same persisted state -- copy the artifacts.
+        other = BufferManager(name=f"test-bm-{uuid.uuid4().hex[:8]}")
+        try:
+            shutil.copytree(bmr.instance_dir, other.instance_dir, dirs_exist_ok=True)
+            await _restore_create_buffers(other)
+
+            restored_first = other.get_buffer("first")
+            restored_second = other.get_buffer("second")
+            assert restored_first is not None and restored_second is not None
+            assert restored_first.get_text() == "one\ntwo"
+            assert restored_second.get_text() == "threefour"
+
+            # Timestamps survive the round trip.
+            assert restored_first.created_at == original_first.created_at
+            assert restored_first.modified_at == original_first.modified_at
+            assert restored_second.modified_at == original_second.modified_at
+
+            # The status listing was re-seeded with every restored buffer --
+            # including the status buffer itself, unlike the live refresh path.
+            records = json.loads(other.get_buffer(_STATUS_BUFFER).get_text())
+            assert {"first", "second"} <= {r["name"] for r in records}
+        finally:
+            other._watchdog.stop()
+            shutil.rmtree(other.instance_dir, ignore_errors=True)
+
+    async def test_restore_fires_create_hooks(self, bmr, no_watchdog_watches):
+        # Firing creation hooks during restore is the boot mechanism for
+        # subclasses: hooks re-register internal tasks, threads, and jobs.
+        fired = []
+
+        def recorder(bm, buf, args):
+            fired.append(buf.name)
+
+        await bmr.create_buffer("first", text="one")
+        other = BufferManager(name=f"test-bm-{uuid.uuid4().hex[:8]}")
+        try:
+            shutil.copytree(bmr.instance_dir, other.instance_dir, dirs_exist_ok=True)
+            other.register_buffer_pattern_hook(
+                HookPoint.AFTER_CREATE_BUFFER, "recorder", ".*", recorder
+            )
+            await _restore_create_buffers(other)
+            assert "first" in fired
+            assert other.get_buffer("first") is not None
+        finally:
+            other._watchdog.stop()
+            shutil.rmtree(other.instance_dir, ignore_errors=True)
+
+    async def test_restore_preserves_manifest_entries(self, bmr, no_watchdog_watches):
+        await bmr.create_buffer("first", text="one")
+        other = BufferManager(name=f"test-bm-{uuid.uuid4().hex[:8]}")
+        try:
+            shutil.copytree(bmr.instance_dir, other.instance_dir, dirs_exist_ok=True)
+            await _restore_create_buffers(other)
+            manifest = json.loads((other.instance_dir / "buffer_manager.json").read_text())
+            # The user buffer's entry survives the deferred flush unchanged.
+            assert manifest["first"]["created_at"] == bmr.get_buffer("first").created_at
+            assert manifest["first"]["modified_at"] == bmr.get_buffer("first").modified_at
+        finally:
+            other._watchdog.stop()
+            shutil.rmtree(other.instance_dir, ignore_errors=True)
+
+    async def test_restore_without_persisted_state_is_a_noop(self, bmr):
+        # Remove every trace of persisted state -- the restore must be a safe
+        # no-op, not an error (the persistence dir exists from construction).
+        manifest = bmr.instance_dir / "buffer_manager.json"
+        if manifest.exists():
+            manifest.unlink()
+        shutil.rmtree(bmr.instance_dir / "buffer_manager", ignore_errors=True)
+        await _restore_create_buffers(bmr)
+        assert bmr.get_buffer(_STATUS_BUFFER) is not None

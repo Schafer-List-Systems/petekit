@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "petekit"
-version = "0.5.89"
+version = "0.5.90"
 description = "PeteOS Kit — agentic building blocks for streams, text, and images"
 requires-python = ">=3.10"
 dependencies = [
-    "peteos",
+    "peteos>=0.6.27",
     "paatch",
     "diff-match-patch",
     "jsonpatch",

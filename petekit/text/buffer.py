@@ -413,9 +413,11 @@ class Buffer:
         if lo == hi:
             return {"ok": False, "error": f"The range you specified is empty (start=end={lo}). Nothing was replaced."}
 
-        # Extract the target segment text using get_text and keep the entries for clustering.
+        # Extract the target segment text and keep the entries for clustering.
+        # The text is joined entry-exact without a trailing newline -- a bounded
+        # range must not gain a phantom empty line when the edit is committed.
         segment_entries = self.lines[lo:hi]
-        segment_text = self.get_text(lo, hi)
+        segment_text = "\n".join(e.data for e in segment_entries)
 
         # Find every occurrence of old_string within the segment.
         all_ranges: list[tuple[int, int]] = []
@@ -540,7 +542,9 @@ class Buffer:
         """Return a result dict with the buffer after a unified diff is applied, or an error.
 
         Returns {"ok": True, "buffer": Buffer, "count": int} on success.
-        Returns {"ok": False, "error": str} if the patch cannot be parsed or applied.
+        Returns {"ok": False, "error": str} when the patch cannot be parsed. The diff is
+        applied by paatch, which matches hunks fuzzily: context lines are not verified
+        against the buffer content, and a hunk that aligns nowhere is appended.
         The returned buffer shares this buffer's hooks dict — use copy() if independence is needed.
         """
         # Import paatch; surface a clear error if it is not installed.

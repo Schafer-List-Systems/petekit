@@ -381,35 +381,45 @@ async def _restore_create_buffers(self: BufferManager) -> None:
     # Sort by creation time so that buffers are restored oldest first.
     valid_manifests.sort(key=lambda x: x[0])
 
-    # Restore each buffer from its manifest — oldest first.
-    total_manifest_entries = len(valid_manifests)
-    restored_count = 0
-    for _, name, meta in valid_manifests:
-        # Extract the timestamps from the already-loaded manifest entry.
-        created_at = meta.get("created_at")
-        modified_at = meta.get("modified_at")
+    # Restore each buffer from its manifest — oldest first. The per-buffer persists
+    # update the in-memory manifest; the file write is deferred to once after the
+    # loop — an O(n) manifest write per creation is O(n²) overall.
+    self._defer_manifest_write = True
+    try:
+        total_manifest_entries = len(valid_manifests)
+        restored_count = 0
+        for _, name, meta in valid_manifests:
+            # Extract the timestamps from the already-loaded manifest entry.
+            created_at = meta.get("created_at")
+            modified_at = meta.get("modified_at")
 
-        # Guard: skip if the content file is absent — nothing to restore.
-        content_path = dir / name
-        if not content_path.exists():
-            continue
+            # Guard: skip if the content file is absent — nothing to restore.
+            content_path = dir / name
+            if not content_path.exists():
+                continue
 
-        # Register this buffer in the in-memory buffer manifest.
-        self._buffer_manifest[name] = meta
+            # Register this buffer in the in-memory buffer manifest.
+            self._buffer_manifest[name] = meta
 
-        # Load the raw buffer content from the corresponding content file.
-        text = content_path.read_text()
+            # Load the raw buffer content from the corresponding content file.
+            text = content_path.read_text()
 
-        # Re-create the buffer with its original timestamps.
-        metadata = {"created_at": created_at, "modified_at": modified_at or created_at}
-        try:
-            await _create_buffer_implementation(self, name, text, False, metadata)
-        except Exception as e:
-            # Best-effort: non-critical restore — log and continue.
-            logging.warning(f"[_restore_create_buffers] failed to restore buffer '{name}': {e}")
-            continue
+            # Re-create the buffer with its original timestamps.
+            metadata = {"created_at": created_at, "modified_at": modified_at or created_at}
+            try:
+                await _create_buffer_implementation(self, name, text, False, metadata)
+            except Exception as e:
+                # Best-effort: non-critical restore — log and continue.
+                logging.warning(f"[_restore_create_buffers] failed to restore buffer '{name}': {e}")
+                continue
 
-        restored_count += 1
+            restored_count += 1
+    finally:
+        self._defer_manifest_write = False
+
+    # Flush the manifest once — hooks fired during restoration may have created
+    # or updated buffers, so the in-memory manifest is authoritative here.
+    _write_manifest(self)
 
     logging.info(
         f"[_restore_create_buffers] restore complete: {restored_count}/{total_manifest_entries} buffers restored, "
@@ -494,10 +504,12 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
         "modified_at": buffer.modified_at,
     }
 
-    # Write the global manifest to disk — a watchdog seeing only the content file
-    # is a no-op since the buffer is not yet in the manifest.
-    manifest_path = _get_persistence_manifest(bm)
-    manifest_path.write_text(json.dumps(bm._buffer_manifest, indent=2))
+    # Update the global manifest on disk — deferred while a bulk restore is in
+    # flight: the in-memory manifest is current, and _restore_create_buffers
+    # flushes it once after the last buffer. Content files are always written —
+    # they are the durable per-buffer data.
+    if not bm._defer_manifest_write:
+        _write_manifest(bm)
 
     # Write content second
     buffer_path.parent.mkdir(parents=True, exist_ok=True)
@@ -534,6 +546,16 @@ def _drop_persisted_buffer(bm: BufferManager, buffer_name: str) -> None:
     # Delete content second — the manifest entry is already gone, so this delete
     # event is ignored by the watchdog.
     (dir / buffer_name).unlink(missing_ok=True)
+
+
+def _write_manifest(bm: BufferManager) -> None:
+    """Serialize the in-memory manifest and write it to disk.
+
+    A watchdog seeing only a content file is a no-op while the manifest is not
+    yet written, so the manifest is always written before the content file.
+    """
+    manifest_path = _get_persistence_manifest(bm)
+    manifest_path.write_text(json.dumps(bm._buffer_manifest, indent=2))
 
 
 def _make_persist_buffer_hook(bm: BufferManager) -> AfterUpdateBuffer:
@@ -792,8 +814,9 @@ async def _create_buffer_implementation(
 
     # For new buffers: behave as a creation — gate through pre-create hooks, then create the buffer.
     else:
-        # Build a working buffer for pre-create hooks to inspect.
-        buf = Buffer(name=name, lines=new_lines, created_at=created_at, modified_at=created_at)
+        # Build a working buffer for pre-create hooks to inspect. The metadata's
+        # modified_at must flow through -- dropping it breaks timestamp restoration.
+        buf = Buffer(name=name, lines=new_lines, created_at=created_at, modified_at=modified_at)
 
         # Mirror all pattern-based hook points into the buffer before creation hooks fire.
         _initialize_buffer_hooks(bm, buf, HookPoint.BEFORE_CREATE_BUFFER)
@@ -943,6 +966,11 @@ class BufferManager(AgenticObject):
 
     _MAX_CHUNK_CHARS = 8000
     _NUM_CLUSTERS = 5
+
+    # Set while the restore hook bulk-restores buffers: the in-memory manifest is
+    # current throughout, and the manifest file is flushed once after the last
+    # buffer instead of once per buffer — an O(n) write per creation is O(n²) overall.
+    _defer_manifest_write = False
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1589,12 +1617,14 @@ class BufferManager(AgenticObject):
     async def patch_buffer(self, name: str, patch_text: str) -> dict[str, Any]:
         """Apply a unified diff to the buffer content.
 
-        The patch_text must be a valid unified diff. Lines starting with '-' are removed;
+        The patch_text must be a structurally valid unified diff. Lines starting with '-' are removed;
         lines starting with '+' are added; context lines (prefixed with space) are used for
         alignment. The buffer content is used as the "original" state that the patch is applied to.
 
-        If the patch cannot be applied (e.g. context lines no longer match), returns an error
-        with the failed hunk context so the caller can inspect and retry.
+        The diff is applied fuzzily: context lines are NOT verified against the current buffer
+        content. A patch written against an outdated read applies at the closest match or is
+        appended to the buffer -- with ok=True either way. If the buffer might have changed
+        since it was read, read_buffer first and regenerate the diff from the fresh content.
         """
         # Validate the named buffer exists.
         if name not in self._buffers:
