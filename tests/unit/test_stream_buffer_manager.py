@@ -1,321 +1,258 @@
-"""Unit tests for StreamBufferManager, especially time-based reading and hook behavior."""
+"""Unit tests for StreamBufferManager: stream markers, append-only writes, and time-based reading."""
 
 from __future__ import annotations
 
-import asyncio
-import time
+import shutil
+import uuid
+
 import pytest
 
+from peteos.engine import Runner
+
 from petekit.stream.stream_buffer_manager import StreamBufferManager, _resolve_time
-from petekit.text.buffer_manager import Buffer, BufferEntry
+from petekit.text.buffer import BufferEntry
 
 
 @pytest.fixture
-async def sbm():
-    return StreamBufferManager()
+def sbm():
+    """A real StreamBufferManager with its own instance dir, cleaned up afterwards."""
+    manager = StreamBufferManager(name=f"test-sbm-{uuid.uuid4().hex[:8]}")
+    yield manager
+    manager._watchdog.stop()
+    shutil.rmtree(manager.instance_dir, ignore_errors=True)
 
 
-class TestStreamBufferCreateDrop:
-    async def test_create_stream_requires_stream_prefix(self, sbm):
-        # Stream buffers can be created with any name — no prefix required.
-        result = await sbm.create_buffer("any_name", stream=True)
-        assert result["ok"]
-        assert "any_name" in sbm.stream_buffer_configs
+@pytest.fixture
+async def sbm_with_stream(sbm):
+    """A real stream whose six entries carry fixed timestamps 10..60.
 
-    async def test_create_stream_ok(self, sbm):
-        result = await sbm.create_buffer("stream:test", stream=True)
-        assert result["ok"]
-        assert "stream:test" in sbm.stream_buffer_configs
+    The last entry is the empty in-progress line a real append-only stream
+    ends with.
+    """
+    await sbm.create_stream_buffer("stream:t", text="a\nb\nc\nd\ne\n")
+    buf = sbm.get_buffer("stream:t")
+    data = ["a", "b", "c", "d", "e", ""]
+    ts = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+    buf.lines = [BufferEntry(data=d, modified_at=t) for t, d in zip(ts, data)]
+    buf.modified_at = ts[-1]
+    return sbm
 
-    async def test_create_stream_twice_blocked(self, sbm):
-        await sbm.create_buffer("stream:test", stream=True)
-        result = await sbm.create_buffer("stream:test", stream=True)
-        assert not result["ok"]
 
-    async def test_create_stream_overwrite(self, sbm):
-        await sbm.create_buffer("stream:test", stream=True)
-        result = await sbm.create_buffer("stream:test", stream=True, overwrite=True)
-        assert result["ok"]
-
-    async def test_drop_stream_cleans_up_config(self, sbm):
-        await sbm.create_buffer("stream:test", stream=True)
-        await sbm.drop_buffer("stream:test")
-        assert "stream:test" not in sbm.stream_buffer_configs
-
-    async def test_drop_non_stream_still_works(self, sbm):
-        await sbm.create_buffer("regular")
-        result = await sbm.drop_buffer("regular")
-        assert result["ok"]
+def _timestamps(content: str) -> list[float]:
+    """Extract the timestamp prefixes from time-based read content."""
+    return [
+        float(line.split(")")[0].split("(")[1])
+        for line in content.split("\n")
+        if "(" in line
+    ]
 
 
 class TestResolveTime:
-    async def test_positive_passes_through(self, sbm):
-        result = _resolve_time(123.456, anchor=200.0)
-        assert result == 123.456
+    def test_positive_passes_through(self):
+        assert _resolve_time(123.456, anchor=200.0) == 123.456
 
-    async def test_negative_adds_to_anchor(self, sbm):
-        result = _resolve_time(-30.0, anchor=100.0)
-        assert result == 70.0
+    def test_negative_adds_to_anchor(self):
+        assert _resolve_time(-30.0, anchor=100.0) == 70.0
 
-    async def test_zero_is_absolute_not_relative(self, sbm):
-        result = _resolve_time(-0.0, anchor=100.0)
-        assert result == -0.0
+    def test_negative_zero_is_absolute_not_relative(self):
+        # -0.0 compares equal to 0.0 and must not be treated as a relative
+        # offset -- otherwise it would resolve to the anchor itself.
+        assert _resolve_time(-0.0, anchor=100.0) == 0.0
+        assert _resolve_time(-0.0, anchor=100.0) < 100.0
 
 
-class TestStreamBufferReadBufferTimeBased:
-    @pytest.fixture
-    async def _sbm_with_stream(self, sbm):
-        ts = [10.0, 20.0, 30.0, 40.0, 50.0]
-        data = ["a", "b", "c", "d", "e"]
-        entries = [BufferEntry(data=d, modified_at=t) for t, d in zip(ts, data)]
-        sbm._buffers["stream:t"] = Buffer(name="stream:t", lines=entries, created_at=ts[0], modified_at=ts[-1])
-        sbm.stream_buffer_configs["stream:t"] = type("C", (), {"hooks": {}, "created_at": ts[0]})()
-        return sbm
-
-    async def test_absolute_range_inclusive(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=20.0, end=40.0, show_line_numbers=False)
+class TestStreamMarkers:
+    async def test_create_stream_buffer_marks_the_buffer(self, sbm):
+        result = await sbm.create_stream_buffer("events", text="entry\n")
         assert result["ok"]
-        lines = result["content"].split("\n")
-        timestamps_in_content = [float(l.split(")")[0][1:]) for l in lines]
-        assert timestamps_in_content == [20.0, 30.0, 40.0]
+        assert sbm.get_buffer("events") is not None
+        assert sbm.get_buffer("events[stream]") is not None
+        assert sbm.is_stream_buffer("events")
 
-    async def test_float_start_only(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=35.0, show_line_numbers=False)
+    async def test_create_stream_buffer_carries_content(self, sbm):
+        await sbm.create_stream_buffer("events", text="entry\n")
+        assert sbm.get_buffer("events").get_text() == "entry\n"
+
+    async def test_create_stream_buffer_twice_blocked(self, sbm):
+        await sbm.create_stream_buffer("events", text="entry\n")
+        result = await sbm.create_stream_buffer("events", text="entry\n")
+        assert not result["ok"]
+
+    async def test_create_stream_buffer_overwrite_rejected_by_append_only(self, sbm):
+        # Overwriting a stream's content is exactly what append-only forbids --
+        # the enforcement hook rejects the overwrite of an existing stream.
+        await sbm.create_stream_buffer("events", text="entry\n")
+        result = await sbm.create_stream_buffer("events", text="new\n", overwrite=True)
+        assert not result["ok"]
+        assert "append-only" in result["error"]
+        assert sbm.get_buffer("events").get_text() == "entry\n"
+
+    async def test_dropping_origin_removes_stream_status(self, sbm):
+        await sbm.create_stream_buffer("events", text="entry\n")
+        await sbm.drop_buffer("events")
+        assert not sbm.is_stream_buffer("events")
+
+    async def test_plain_buffer_is_not_a_stream(self, sbm):
+        await sbm.create_buffer("plain", text="x")
+        assert not sbm.is_stream_buffer("plain")
+
+    async def test_doc_buffer_seeded(self, sbm):
+        assert sbm.get_buffer("doc:stream_buffers") is not None
+
+
+class TestAppendOnly:
+    async def test_append_with_trailing_newline_allowed(self, sbm_with_stream):
+        result = await sbm_with_stream.write_buffer("stream:t", "f\n")
         assert result["ok"]
-        lines = result["content"].split("\n")
-        assert len(lines) == 2
-        timestamps = [float(l.split(")")[0][1:]) for l in lines]
-        assert timestamps == [40.0, 50.0]
+        # The appended text continues the empty in-progress line.
+        assert sbm_with_stream.get_buffer("stream:t").get_text() == "a\nb\nc\nd\ne\nf\n"
 
-    async def test_float_end_only(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", end=25.0, show_line_numbers=False)
+    async def test_removing_content_via_edit_rejected(self, sbm_with_stream):
+        result = await sbm_with_stream.edit_buffer("stream:t", "b\n", "")
+        assert not result["ok"]
+        assert "append-only" in result["error"]
+
+    async def test_missing_trailing_newline_rejected(self, sbm_with_stream):
+        result = await sbm_with_stream.write_buffer("stream:t", "f")
+        assert not result["ok"]
+        assert "trailing newline" in result["error"]
+
+    async def test_middle_insert_rejected(self, sbm_with_stream):
+        result = await sbm_with_stream.write_buffer("stream:t", "X", pos=2)
+        assert not result["ok"]
+        assert "append-only" in result["error"]
+
+    async def test_completing_the_in_progress_line_allowed(self, sbm_with_stream):
+        # Appending to the empty in-progress line is a pure append.
+        result = await sbm_with_stream.write_buffer("stream:t", "f\n")
         assert result["ok"]
-        lines = result["content"].split("\n")
-        timestamps = [float(l.split(")")[0][1:]) for l in lines]
-        assert timestamps == [10.0, 20.0]
 
-    async def test_start_beyond_all_entries(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=100.0)
+    async def test_edit_buffer_replacement_rejected(self, sbm_with_stream):
+        result = await sbm_with_stream.edit_buffer("stream:t", "c", "C")
+        assert not result["ok"]
+        assert "append-only" in result["error"]
+
+    async def test_patch_buffer_modification_rejected(self, sbm_with_stream):
+        patch = "--- s\n+++ s\n@@ -1,1 +1,1 @@\n-a\n+A\n"
+        result = await sbm_with_stream.patch_buffer("stream:t", patch)
+        assert not result["ok"]
+        assert "append-only" in result["error"]
+
+    async def test_overwrite_keeps_enforcement(self, sbm):
+        # After a drop-and-recreate cycle the enforcement hook is re-registered
+        # by the fresh [stream] option buffer.
+        await sbm.create_stream_buffer("events", text="entry\n")
+        await sbm.drop_buffer("events")
+        await sbm.create_stream_buffer("events", text="new\n", overwrite=True)
+        result = await sbm.edit_buffer("events", "new", "rewritten")
+        assert not result["ok"]
+        assert "append-only" in result["error"]
+
+
+class TestTimeBasedReading:
+    async def test_absolute_range_is_inclusive_of_bounds(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", start=20.0, end=40.0)
+        assert result["ok"]
+        assert _timestamps(result["content"]) == [20.0, 30.0, 40.0]
+
+    async def test_float_start_only(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", start=35.0)
+        assert result["ok"]
+        assert _timestamps(result["content"]) == [40.0, 50.0, 60.0]
+
+    async def test_float_end_only(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", end=25.0)
+        assert result["ok"]
+        assert _timestamps(result["content"]) == [10.0, 20.0]
+
+    async def test_start_beyond_all_entries_rejected(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", start=100.0)
         assert not result["ok"]
         assert "No entries at or after" in result["error"]
 
-    async def test_end_before_all_entries(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", end=5.0)
+    async def test_end_before_all_entries_rejected(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", end=5.0)
         assert not result["ok"]
         assert "No entries at or before" in result["error"]
 
-    async def test_empty_buffer_error(self, _sbm_with_stream):
-        _sbm_with_stream._buffers["stream:empty"] = Buffer(name="stream:empty", lines=[], created_at=0.0, modified_at=0.0)
-        _sbm_with_stream.stream_buffer_configs["stream:empty"] = type("C", (), {"hooks": [], "created_at": 0.0})()
-        result = await _sbm_with_stream.read_buffer("stream:empty", start=0.0)
+    async def test_negative_start_relative_to_last_entry(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", start=-20.0)
+        assert result["ok"]
+        # anchor is 60 (the in-progress line) -- -20 resolves to 40.
+        assert _timestamps(result["content"]) == [40.0, 50.0, 60.0]
+
+    async def test_negative_end_relative_to_last_entry(self, sbm_with_stream):
+        # The end bound is inclusive of entries at the resolved timestamp
+        # (bisect_right): end=-20 resolves to 40 and keeps the entry at 40.
+        result = await sbm_with_stream.read_buffer("stream:t", end=-20.0)
+        assert result["ok"]
+        assert _timestamps(result["content"]) == [10.0, 20.0, 30.0, 40.0]
+
+    async def test_both_negative_relative_range(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", start=-30.0, end=-10.0)
+        assert result["ok"]
+        assert _timestamps(result["content"]) == [30.0, 40.0, 50.0]
+
+    async def test_negative_zero_reads_from_the_beginning(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", start=-0.0)
+        assert result["ok"]
+        assert _timestamps(result["content"]) == [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+
+    async def test_time_based_reads_show_timestamps(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", start=20.0, end=30.0)
+        assert result["ok"]
+        assert "(20.000000)" in result["content"]
+
+    async def test_raw_time_based_read_returns_plain_string(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", start=20.0, end=30.0, raw=True)
+        assert isinstance(result, str)
+        assert "20.000000" not in result  # raw skips the auto timestamps
+        assert "b" in result
+
+    async def test_time_based_read_on_non_stream_rejected(self, sbm_with_stream):
+        await sbm_with_stream.create_buffer("regular", text="x")
+        result = await sbm_with_stream.read_buffer("regular", start=10.0)
         assert not result["ok"]
-        assert "empty" in result["error"]
+        assert "has no [stream] option" in result["error"]
 
-    async def test_non_stream_buffer_rejects_float(self, _sbm_with_stream):
-        await _sbm_with_stream.create_buffer("regular", text="x")
-        result = await _sbm_with_stream.read_buffer("regular", start=10.0)
-        assert not result["ok"]
-        assert "Only stream buffers support" in result["error"]
-
-
-class TestStreamBufferReadBufferRelativeTime:
-    @pytest.fixture
-    async def _sbm_with_stream(self, sbm):
-        ts = [10.0, 20.0, 30.0, 40.0, 50.0]
-        data = ["a", "b", "c", "d", "e"]
-        entries = [BufferEntry(data=d, modified_at=t) for t, d in zip(ts, data)]
-        sbm._buffers["stream:t"] = Buffer(name="stream:t", lines=entries, created_at=ts[0], modified_at=ts[-1])
-        sbm.stream_buffer_configs["stream:t"] = type("C", (), {"hooks": {}, "created_at": ts[0]})()
-        return sbm
-
-    async def test_negative_start_relative_to_last_entry(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=-20.0, show_line_numbers=False)
-        assert result["ok"]
-        lines = result["content"].split("\n")
-        timestamps = [float(l.split(")")[0][1:]) for l in lines]
-        assert timestamps == [30.0, 40.0, 50.0]
-
-    async def test_negative_end_relative_to_last_entry(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", end=-20.0, show_line_numbers=False)
-        assert result["ok"]
-        lines = result["content"].split("\n")
-        timestamps = [float(l.split(")")[0][1:]) for l in lines]
-        assert timestamps == [10.0, 20.0, 30.0]
-
-    async def test_both_negative_relative_range(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=-30.0, end=-10.0, show_line_numbers=False)
-        assert result["ok"]
-        lines = result["content"].split("\n")
-        timestamps = [float(l.split(")")[0][1:]) for l in lines]
-        assert timestamps == [20.0, 30.0, 40.0]
-
-    async def test_negative_zero_means_from_start(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=-0.0, show_line_numbers=False)
-        assert result["ok"]
-        lines = result["content"].split("\n")
-        assert len(lines) == 5
-        timestamps = [float(l.split(")")[0][1:]) for l in lines]
-        assert timestamps == [10.0, 20.0, 30.0, 40.0, 50.0]
-
-    async def test_negative_start_large_offset_captures_all(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=-200.0)
-        assert result["ok"]
-        lines = result["content"].split("\n")
-        assert len(lines) == 5
-
-    async def test_negative_end_exceeds_range(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", end=-200.0)
-        assert not result["ok"]
-        assert "No entries at or before" in result["error"]
-
-
-class TestStreamBufferReadBufferLineBased:
-    @pytest.fixture
-    async def _sbm_with_stream(self, sbm):
-        ts = [10.0, 20.0, 30.0, 40.0, 50.0]
-        data = ["a", "b", "c", "d", "e"]
-        entries = [BufferEntry(data=d, modified_at=t) for t, d in zip(ts, data)]
-        sbm._buffers["stream:t"] = Buffer(name="stream:t", lines=entries, created_at=ts[0], modified_at=ts[-1])
-        sbm.stream_buffer_configs["stream:t"] = type("C", (), {"hooks": {}, "created_at": ts[0]})()
-        return sbm
-
-    async def test_read_all_with_timestamps(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", show_timestamps=True, show_line_numbers=True)
-        assert result["ok"]
-        lines = result["content"].split("\n")
-        assert len(lines) == 5
-        for line in lines:
-            assert line.startswith("1: (10.0)") or ":" in line
-
-    async def test_read_range_0_based(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=1, end=4, show_timestamps=True, show_line_numbers=False)
-        assert result["ok"]
-        lines = result["content"].split("\n")
-        assert len(lines) == 3
-        timestamps = [float(l.split(")")[0][1:]) for l in lines]
-        assert timestamps == [20.0, 30.0, 40.0]
-
-    async def test_negative_index_from_end(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=-2, end=None, show_timestamps=True, show_line_numbers=False)
-        assert result["ok"]
-        lines = result["content"].split("\n")
-        assert len(lines) == 2
-        assert lines[-1] != ""
-        timestamps = [float(l.split(")")[0][1:]) for l in lines if l]
-        assert timestamps == [40.0, 50.0]
-
-
-class TestStreamBufferHookBehavior:
-    @pytest.fixture
-    async def _sbm_with_stream(self, sbm):
-        sbm._buffers["stream:t"] = Buffer(name="stream:t", lines=[], created_at=0.0, modified_at=0.0)
-        sbm.stream_buffer_configs["stream:t"] = type("C", (), {"hooks": {}, "created_at": 0.0})()
-        return sbm
-
-    async def test_hook_receives_entry_and_stream_name(self, _sbm_with_stream):
-        hook_called = []
-        async def capture(sb, text, metadata):
-            hook_called.append((sb, text))
-        _sbm_with_stream.stream_buffer_configs["stream:t"].hooks["capture"] = StreamBufferHook(
-            callable_=capture, priority=0
-        )
-        await _sbm_with_stream.write_buffer("stream:t", "hello")
-        assert len(hook_called) == 1
-        assert hook_called[0] == ("stream:t", "hello")
-
-    async def test_hooks_fire_in_priority_order(self, _sbm_with_stream):
-        order = []
-        async def cb_low(sb, text, metadata):
-            order.append("low")
-        async def cb_high(sb, text, metadata):
-            order.append("high")
-        async def cb_mid(sb, text, metadata):
-            order.append("mid")
-        _sbm_with_stream.stream_buffer_configs["stream:t"].hooks = {
-            "low": StreamBufferHook(callable_=cb_low, priority=10),
-            "high": StreamBufferHook(callable_=cb_high, priority=100),
-            "mid": StreamBufferHook(callable_=cb_mid, priority=50),
-        }
-        await _sbm_with_stream.write_buffer("stream:t", "x")
-        assert order == ["high", "mid", "low"]
-
-    async def test_hook_exception_does_not_propagate(self, _sbm_with_stream):
-        async def bad_hook(sb, text, metadata):
-            raise RuntimeError("boom")
-        _sbm_with_stream.stream_buffer_configs["stream:t"].hooks["boom"] = StreamBufferHook(
-            callable_=bad_hook, priority=0
-        )
-        caught = False
-        try:
-            await _sbm_with_stream.write_buffer("stream:t", "x")
-        except RuntimeError:
-            caught = True
-        assert not caught
-
-    async def test_hook_error_recorded(self, _sbm_with_stream):
-        async def bad_hook(sb, text, metadata):
-            raise ValueError("boom")
-        _sbm_with_stream.stream_buffer_configs["stream:t"].hooks["boom"] = StreamBufferHook(
-            callable_=bad_hook, priority=0
-        )
-        await _sbm_with_stream.write_buffer("stream:t", "x")
-        errors = _sbm_with_stream.stream_buffer_configs["stream:t"].hooks["boom"].errors
-        assert len(errors) == 1
-        assert "boom" in errors[0].error
-
-
-class TestListStreamBuffers:
-    async def test_lists_all_streams(self, sbm):
-        await sbm.create_buffer("stream:a", stream=True)
-        await sbm.create_buffer("stream:b", stream=True)
-        result = sbm.list_stream_buffers()
-        names = [r["name"] for r in result]
-        assert "stream:a" in names
-        assert "stream:b" in names
-
-    async def test_includes_hook_count(self, sbm):
-        await sbm.create_buffer("stream:t", stream=True)
-        async def dummy(entry, sb):
-            pass
-        sbm.stream_buffer_configs["stream:t"].hooks["dummy"] = StreamBufferHook(
-            callable_=dummy, priority=0
-        )
-        result = sbm.list_stream_buffers()
-        entry = next(r for r in result if r["name"] == "stream:t")
-        assert entry["hook_count"] == 1
-
-    async def test_includes_created_at(self, sbm):
-        before = time.time()
-        await sbm.create_buffer("stream:t", stream=True)
-        after = time.time()
-        result = sbm.list_stream_buffers()
-        entry = next(r for r in result if r["name"] == "stream:t")
-        assert entry["created_at"] >= before
-        assert entry["created_at"] <= after
-
-
-class TestReadBufferReturnValues:
-    @pytest.fixture
-    async def _sbm_with_stream(self, sbm):
-        ts = [10.0, 20.0, 30.0]
-        data = ["a", "b", "c"]
-        entries = [BufferEntry(data=d, modified_at=t) for t, d in zip(ts, data)]
-        sbm._buffers["stream:t"] = Buffer(name="stream:t", lines=entries, created_at=ts[0], modified_at=ts[-1])
-        sbm.stream_buffer_configs["stream:t"] = type("C", (), {"hooks": {}, "created_at": ts[0]})()
-        return sbm
-
-    async def test_content_return_has_ok_and_content_and_line_range(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=0.0, end=30.0)
-        assert result["ok"]
-        assert "content" in result
-        assert "start" in result
-        assert "end" in result
-
-    async def test_empty_range_outside_data_is_error(self, _sbm_with_stream):
-        result = await _sbm_with_stream.read_buffer("stream:t", start=5.0, end=5.0)
+    async def test_time_based_read_on_missing_buffer_rejected(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("missing", start=10.0)
         assert not result["ok"]
 
+    async def test_line_based_reading_still_works_on_streams(self, sbm_with_stream):
+        result = await sbm_with_stream.read_buffer("stream:t", start=1, end=3)
+        assert result["ok"]
+        assert result["content"] == "b\nc\n"
 
-if __name__ == "__main__":
-    import sys
-    sys.exit(pytest.main(standalone_mode=False, exit=False))
+
+class TestTimeBasedContextProtection:
+    async def test_agent_context_marks_entries_seen(self, sbm_with_stream, monkeypatch):
+        monkeypatch.setattr(Runner, "returns_to_context", lambda: True)
+        buf = sbm_with_stream.get_buffer("stream:t")
+        await sbm_with_stream.read_buffer("stream:t", start=20.0, end=40.0)
+        # The resolved range [1:4) covers entries b, c, d.
+        assert [e.agent_at is not None for e in buf.lines] == [
+            False, True, True, True, False, False,
+        ]
+
+    async def test_python_caller_does_not_mark_entries(self, sbm_with_stream):
+        await sbm_with_stream.read_buffer("stream:t", start=20.0, end=40.0)
+        assert all(e.agent_at is None for e in sbm_with_stream.get_buffer("stream:t").lines)
+
+    async def test_agent_context_gets_oversize_hint(self, sbm, monkeypatch):
+        monkeypatch.setattr(Runner, "returns_to_context", lambda: True)
+        await sbm.create_stream_buffer("big", text="x" * 100 + "\n")
+        buf = sbm.get_buffer("big")
+        buf.lines = [BufferEntry(data="x" * 100, modified_at=1.0)] * 100
+        result = await sbm.read_buffer("big", start=0.0, end=100.0)
+        assert not result["ok"]
+        assert "exceeds" in result["error"]
+
+    async def test_python_caller_gets_full_content_beyond_threshold(self, sbm, monkeypatch):
+        monkeypatch.setattr(Runner, "returns_to_context", lambda: False)
+        await sbm.create_stream_buffer("big", text="x" * 100 + "\n")
+        buf = sbm.get_buffer("big")
+        buf.lines = [BufferEntry(data="x" * 100, modified_at=1.0)] * 100
+        result = await sbm.read_buffer("big", start=0.0, end=100.0)
+        assert result["ok"]
+        assert len(result["content"]) > 8000
