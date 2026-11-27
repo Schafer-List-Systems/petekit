@@ -15,8 +15,13 @@ from fastapi.websockets import WebSocket
 
 from peteos.oap.agentic_object import AgenticObject
 
+from petekit.function.function_caller import FunctionCaller
 from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint
-from petekit.text.option_buffer_manager import _origin_name_from_option_buffer_name
+from petekit.text.option_buffer_manager import (
+    _fire_action,
+    _origin_name_from_option_buffer_name,
+    validate_and_prepare_action_config,
+)
 from petekit.connectivity.web_server import get_server
 
 
@@ -76,11 +81,16 @@ Cards are placed on content buffers and subscribed to one or more dashboard serv
      {event: "update_card", id: "my_card", payload: <raw-text>}
    -> The browser re-renders by calling updateContent on that card.
 
-8. When the dashboard card option buffer drops, the Dashboarder closes the card on all servers.
+8. When a card is clicked in the browser, the page sends a click event over the WebSocket:
+     {event: "click_card", id: "<card-id>"}
+   -> The Dashboarder fires the card's on_click actions against the content buffer.
+   -> Actions use the option buffer manager action format: !read, !touch, !notify, or a registered function name.
+
+9. When the dashboard card option buffer drops, the Dashboarder closes the card on all servers.
    -> The Dashboarder broadcasts "remove_card" to all servers.
    -> The browser removes the card layer.
 
-9. When the dashboard server option buffer drops, the endpoints are unmounted.
+10. When the dashboard server option buffer drops, the endpoints are unmounted.
 
 ### Buffer Formats
 
@@ -88,6 +98,7 @@ Cards are placed on content buffers and subscribed to one or more dashboard serv
   Full HTML page served to the browser.
   Must include JS that opens a WebSocket to the server.
   WebSocketListener parses JSON events: create_card, update_card, remove_card, template_updated.
+  Clicking a card layer sends {event: "click_card", id: "<card-id>"} to the server.
   The main page adds/removes/updates card layers via the DOM.
 
 <main-template-buffer>[dashboard]  Dashboard server option buffer (lives on the main template buffer)
@@ -102,6 +113,10 @@ Cards are placed on content buffers and subscribed to one or more dashboard serv
   id: str                          Unique card identifier (used as JS namespace)
   template: str                    Name of the card template buffer (see <card-template-buffer> below)
   servers: list[str]               Dashboard server IDs this card is published to
+  on_click: list[dict]             Optional actions fired against the content buffer when the card
+                                   is clicked. Each entry is an action config of the option buffer
+                                   manager: {"name": "!touch"|"!read"|"!notify"|"<function>", ...}.
+                                   A !drop of the content buffer is rejected by the drop guard.
 
 <card-template-buffer>             Card template buffer (HTML + JS)
   HTML fragment inserted into the card layer.
@@ -200,6 +215,12 @@ _DEFAULT_DASHBOARD_HTML = """
       }
       
       cardList.appendChild(li);
+
+      // Notify the server when the card layer is clicked.
+      li.addEventListener("click", () => {
+        console.log("[Dashboarder] Card clicked:", id);
+        socket.send(JSON.stringify({ event: "click_card", id: id }));
+      });
       console.log("[Dashboarder] === createCardLayer END ===");
     }
 
@@ -579,7 +600,8 @@ async def _ws_handler(
     """Handle the WebSocket stream for the dashboard frontend.
 
     Accepts the WebSocket, registers the client, replays existing cards,
-    and pumps incoming events until the connection drops.
+    pumps incoming events until the connection drops, and unregisters the
+    client so broadcasts stop targeting the dead socket.
     """
     # Accept the WebSocket connection and establish the session.
     await websocket.accept()
@@ -601,9 +623,12 @@ async def _ws_handler(
             _logger.warning(f"[Dashboarder] WS[{dashboard.id}] connection error: {exc}")
             break
 
-        # Log the received event and forward it to the dashboarder for processing.
+        # Log the received event and dispatch it to the message handler.
         _logger.debug(f"[Dashboarder] WS[{dashboard.id}] received: {data}")
         await _ws_message_handler(dashboarder, dashboard, data)
+
+    # Unregister the client so broadcasts stop targeting the dead connection.
+    dashboard.clients.discard(client)
 
 
 async def _ws_message_handler(
@@ -613,20 +638,65 @@ async def _ws_message_handler(
 ) -> None:
     """Handle a single WebSocket message from the browser.
 
-    Receives and dispatches create_card, update_card, and remove_card events
-    to and from the browser. Maintains the set of connected clients.
+    Dispatches click_card events to the on_click actions configured on the
+    clicked card's option buffer. Each action fires against the card's
+    content buffer via the option buffer manager's action machinery.
     """
-    pass
+    # Guard that the message is a click event carrying a card ID.
+    if not isinstance(data, dict) or data.get("event") != "click_card":
+        return
+    card_id = data.get("id")
+    if not isinstance(card_id, str) or not card_id:
+        return
+
+    # Scan the card option buffers for the config whose card ID matches the click.
+    # The first match wins -- card IDs are expected to be unique.
+    for buf_name in dashboarder.list_buffers():
+        # Skip buffers that are not dashboard card option buffers.
+        if not re.match(_DASHBOARD_CARD_OPTION_BUFFER_PATTERN, buf_name):
+            continue
+
+        # Read and parse the card config, skipping unreadable ones.
+        option_buffer = dashboarder.get_buffer(buf_name)
+        if option_buffer is None:
+            continue
+        text = option_buffer.get_text()
+        if not text:
+            continue
+        try:
+            config: dict[str, Any] = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(config, dict):
+            continue
+
+        # Skip cards with a different ID.
+        if config.get("id") != card_id:
+            continue
+
+        # Derive the content buffer name -- the actions fire against it.
+        origin_name = _origin_name_from_option_buffer_name(buf_name)
+        if origin_name is None:
+            continue
+
+        # Fire each configured on_click action against the content buffer.
+        for action in config.get("on_click", []):
+            await _fire_action(dashboarder, action, origin_name)
+
+        return
+
+    # Log the unmatched click at debug level -- stale clicks from removed cards are harmless.
+    _logger.debug(f"[Dashboarder] WS[{dashboard.id}] click for unknown card '{card_id}'")
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
 # Hooks                                                                                                                #
 # -------------------------------------------------------------------------------------------------------------------- #
 # Dashboard card option buffer lives on the content buffer: CONTENT[dashboard-card].
-# It holds the card config: {id: "<card-id>", template: "<template-buffer-name>"}.
+# It holds the card config: {id: "<card-id>", template: "<template-buffer-name>", servers: ["<dashboard-id>"]}.
 #
 # Dashboard server option buffer lives on the main page buffer: MAIN[dashboard].
-# It holds the server config: {port: int, host: str, title: str}.
+# It holds the server config: {id: "<dashboard-id>", server: "<web-server-name>", path: "<url-path>", title: "<page-title>"}.
 #
 # Template buffers are regular buffers named by the template field in the card config.
 # The dashboarder does not pattern-match templates -- they are discovered by buffer name.
@@ -878,6 +948,20 @@ def _before_create_dashboard_card(
             if server_id not in dashboarder._dashboards:
                 return f"dashboard server with id '{server_id}' does not exist"
 
+    # Guard 'on_click' only when it is present -- it is optional.
+    if "on_click" in config:
+        # The on_click actions must be a list of action configs.
+        if not isinstance(config["on_click"], list):
+            return f"'on_click' must be a list in '{option_buffer.name}'"
+
+        # Validate and prepare each action via the option buffer manager's machinery.
+        for action in config["on_click"]:
+            if not isinstance(action, dict):
+                return f"each 'on_click' entry must be an object in '{option_buffer.name}'"
+            error = validate_and_prepare_action_config(dashboarder, option_buffer, config, action)
+            if error:
+                return f"{error} in '{option_buffer.name}'"
+
     return None
 
 
@@ -892,7 +976,7 @@ async def _after_create_dashboard_card(
     template buffer by name to get the HTML shell and the update function.
     Then:
       - register the card with the frontend over the WebSocket (send "create_card")
-      - register _after_update_content_card on the content buffer to push live updates
+      - register _after_update_content_buffer on the content buffer to push live updates
     """
     # Read and parse the option buffer as JSON.
     text = option_buffer.get_text()
@@ -990,7 +1074,7 @@ async def _after_drop_dashboard_card(
 
     Extract the card 'id' from the option buffer before it is gone. Then:
       - send "remove_card" over the WebSocket to tear the card down on the frontend
-      - unregister _after_update_content_card from the content buffer to stop updates
+      - unregister _after_update_content_buffer from the content buffer to stop updates
     """
     # Read and parse the option buffer as JSON to get card config.
     text = option_buffer.get_text()
@@ -1050,73 +1134,12 @@ async def _after_drop_dashboard_card(
         await _broadcast_to_dashboard(dashboarder, event, server_id)
 
 
-async def _after_update_content_card(
-    dashboarder: Dashboarder,
-    old_buffer: Buffer,
-    new_buffer: Buffer,
-    args: dict[str, Any],
-) -> None:
-    """Called after the content buffer is updated.
-
-    This hook is registered on the content buffer when its dashboard card
-    option buffer is created. It pushes a "update_card" event to the frontend
-    so the card re-renders or refreshes its data without a full re-create.
-    """
-    # Derive the content buffer name from the option buffer name.
-    origin_name = _origin_name_from_option_buffer_name(new_buffer.name)
-    if origin_name is None:
-        return
-
-    # Resolve the content buffer to unregister the hooks.
-    content_buffer = dashboarder.get_buffer(origin_name)
-    if content_buffer is None:
-        _logger.error(f"[Dashboarder] content buffer '{origin_name}' not found")
-        return
-
-    # Read and parse the option buffer as JSON.
-    text = new_buffer.get_text()
-    if not text:
-        return
-
-    # Parse the config JSON and guard that it is a dict.
-    try:
-        config: dict[str, Any] = json.loads(text)
-    except json.JSONDecodeError:
-        return
-    if not isinstance(config, dict):
-        return
-
-    # Extract the card ID and servers list from the config.
-    card_id = config.get("id")
-    servers: list[str] = config.get("servers", [])
-    if not servers:
-        return
-
-    # Read the payload from the content buffer.
-    payload = content_buffer.get_text()
-
-    # Build the remove_card event payload.
-    event = {
-        "event": "update_card",
-        "id": card_id,
-        "payload": payload,
-    }
-
-    # Broadcast the remove_card event to each target dashboard server.
-    for server_id in servers:
-        if server_id not in dashboarder._dashboards:
-            continue
-
-        # Broadcast the remove_card event to the target dashboard.
-        await _broadcast_to_dashboard(dashboarder, event, server_id)
-
-
 # -------------------------------------------------------------------------------------------------------------------- #
 # Dashboard Server Option Buffer Hooks                                                                                 #
 # -------------------------------------------------------------------------------------------------------------------- #
 # Fired when a dashboard server option buffer is created on or dropped from a main page buffer.
 # The dashboard server option buffer lives on its main page buffer: MAIN[dashboard].
-# It holds {port: int, host: str, title: str}.
+# It holds {id: "<dashboard-id>", server: "<web-server-name>", path: "<url-path>", title: "<page-title>"}.
 
 
 def _before_create_dashboard_server(
@@ -1179,16 +1202,16 @@ def _before_create_dashboard_server(
     option_buffer.set_text(json.dumps(config, indent=2))
 
     # We ensure that the template is filled. To that, we first derive the origin buffer name from the option buffer name.
+    # When the origin name cannot be derived, reject the create.
     origin_name = _origin_name_from_option_buffer_name(option_buffer.name)
     if origin_name is None:
-        _logger.error(f"[Dashboarder] cannot derive origin from '{option_buffer.name}'")
-        return
+        return f"cannot derive origin buffer name from '{option_buffer.name}'"
 
     # Resolve the origin buffer to read its content.
+    # When the origin buffer does not exist yet, reject the create.
     origin_buffer = dashboarder.get_buffer(origin_name)
     if origin_buffer is None:
-        _logger.error(f"[Dashboarder] origin buffer '{origin_name}' not found")
-        return
+        return f"origin buffer '{origin_name}' does not exist"
 
     # Read the origin buffer content for the dashboard page.
     dashboard_html = origin_buffer.get_text()
@@ -1317,10 +1340,8 @@ async def _after_drop_dashboard_server(
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-class Dashboarder(BufferManager, AgenticObject):
-    """I aggregate and surface runtime metrics and system health for AIOS.
-
-    `doc:dashboarder` holds details.
+class Dashboarder(FunctionCaller, BufferManager, AgenticObject):
+    """I am a dashboarder -- `doc:dashboarder` holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:
