@@ -35,13 +35,12 @@ def _mock_buffer(name: str, text: str = "") -> MagicMock:
     buf = MagicMock()
     buf.name = name
     buf.get_text.return_value = text
-    # lines mirrors the text split into BufferEntry objects.
-    # An empty text still produces one empty BufferEntry.
-    lines = [line for line in text.splitlines(keepends=True)]
+    # Lines mirror the real Buffer split: data without the trailing newline,
+    # plus the trailing in-progress entry that every real buffer carries.
     buf.lines = [
         MagicMock(spec=BufferEntry, data=line)
-        for line in lines
-    ] or [MagicMock(spec=BufferEntry, data="")]
+        for line in text.split("\n")
+    ]
     return buf
 
 
@@ -116,45 +115,45 @@ class TestParseRoutingTableOption:
 # -------------------------------------------------------------------------------------------------------------------- #
 
 class TestEvaluateCondition:
-    def test_true_condition_returns_true(self):
+    async def test_true_condition_returns_true(self):
         fn_mgr = MagicMock()
-        result = evaluate_condition(fn_mgr, "true", "any text", "stream", "t1")
+        result = await evaluate_condition(fn_mgr, "true", "any text", "stream", "t1")
         assert result is True
 
-    def test_false_condition_returns_false(self):
+    async def test_false_condition_returns_false(self):
         fn_mgr = MagicMock()
-        result = evaluate_condition(fn_mgr, "false", "any text", "stream", "t1")
+        result = await evaluate_condition(fn_mgr, "false", "any text", "stream", "t1")
         assert result is False
 
-    def test_negation_prefix_negates_inner_condition(self):
+    async def test_negation_prefix_negates_inner_condition(self):
         fn_mgr = MagicMock()
 
         def inner_callable(function_manager: Any, stream: str, text: str, metadata: dict) -> bool:
             return True
 
         fn_mgr.get_function.return_value = {"ok": True, "callable": inner_callable}
-        result = evaluate_condition(fn_mgr, "!custom_cond", "text", "stream", "t1")
+        result = await evaluate_condition(fn_mgr, "!custom_cond", "text", "stream", "t1")
         assert result is False
 
-    def test_condition_not_found_raises_routing_condition_error(self):
+    async def test_condition_not_found_raises_routing_condition_error(self):
         fn_mgr = MagicMock()
         fn_mgr.get_function.return_value = {"ok": False, "error": "not found"}
         with pytest.raises(RoutingConditionError) as exc_info:
-            evaluate_condition(fn_mgr, "missing", "text", "stream", "t1")
+            await evaluate_condition(fn_mgr, "missing", "text", "stream", "t1")
         assert exc_info.value.condition == "missing"
         assert exc_info.value.routing_table == "t1"
 
-    def test_incompatible_signature_raises_routing_condition_error(self):
+    async def test_incompatible_signature_raises_routing_condition_error(self):
         fn_mgr = MagicMock()
         # Return a callable with an incompatible signature (wrong params).
         def bad_callable(x):  # type: ignore[unused]
             return True
         fn_mgr.get_function.return_value = {"ok": True, "callable": bad_callable}
         with pytest.raises(RoutingConditionError) as exc_info:
-            evaluate_condition(fn_mgr, "bad_sig", "text", "stream", "t1")
+            await evaluate_condition(fn_mgr, "bad_sig", "text", "stream", "t1")
         assert "incompatible signature" in exc_info.value.reason
 
-    def test_valid_condition_returns_result(self):
+    async def test_valid_condition_returns_result(self):
         fn_mgr = MagicMock()
         expected_result = True
 
@@ -166,7 +165,7 @@ class TestEvaluateCondition:
 
         # Inspect the function to give it the right signature.
         fn_mgr.get_function.return_value = {"ok": True, "callable": good_callable}
-        result = evaluate_condition(fn_mgr, "mycond", "input text", "stream", "t1")
+        result = await evaluate_condition(fn_mgr, "mycond", "input text", "stream", "t1")
         assert result is expected_result
 
 

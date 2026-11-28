@@ -81,7 +81,7 @@ class ManagedCallable:
 
         # Schedule the callables list to be updated without blocking the caller.
         loop = asyncio.get_running_loop()
-        loop.create_task(self._manager._update_callable_list(self))
+        loop.create_task(_update_callable_list(self._manager, self))
 
     def release(self) -> None:
         """Release a callable reference to this managed callable."""
@@ -90,7 +90,7 @@ class ManagedCallable:
 
         # Schedule the callables list to be updated without blocking the caller.
         loop = asyncio.get_running_loop()
-        loop.create_task(self._manager._update_callable_list(self))
+        loop.create_task(_update_callable_list(self._manager, self))
 
     def _update_callable(self, new_callable: Callable) -> None:
         """Swap the underlying callable and refresh all introspection fields."""
@@ -128,6 +128,9 @@ class CallableRef:
 
         # Copy all introspection attributes from the managed callable.
         self._managed = managed
+
+        # Seed the version with a sentinel that forces the initial field sync.
+        self._version = -1
         self._update_ref()
 
     def _update_ref(self) -> bool:
@@ -379,7 +382,6 @@ def _before_update_callable_list(
 def _before_drop_callable_list(
     manager: "FunctionManager",
     old_buffer: Buffer | None,
-    new_buffer: Buffer,
     args: dict[str, Any],
 ) -> str | None:
     """Refuse to drop the callables list buffer."""

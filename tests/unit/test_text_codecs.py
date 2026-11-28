@@ -6,10 +6,8 @@ import asyncio
 import sys
 import unittest
 
-import jsonpatch
-
 sys.path.insert(0, "/home/frygge/projects/AIOS/peteos-kit")
-sys.path.insert(0, "/home/frygge/projects/private/petekit/src/peteos/peteos")
+sys.path.insert(0, "/home/frygge/projects/AIOS/private/petekit/src/peteos/peteos")
 
 from petekit.utils.text_codecs import make_json_codec
 
@@ -23,6 +21,10 @@ class MockBuffer:
     def __init__(self, lines: list[MockLine]):
         self.lines = lines
 
+    def get_text(self) -> str:
+        """Mirror the real Buffer: lines joined by newline, the last without it."""
+        return "\n".join(line.data for line in self.lines)
+
 
 class TestMakeJsonCodecUnit(unittest.TestCase):
     """Unit-test make_json_codec by calling the returned hook directly with mock objects."""
@@ -34,9 +36,10 @@ class TestMakeJsonCodecUnit(unittest.TestCase):
             calls.append((old_json, new_json, list(patch)))
             return True
 
-        buf = MockBuffer([MockLine('{"a": 1}')])
+        old_buf = MockBuffer([MockLine('{"a": 1}')])
+        new_buf = MockBuffer([MockLine('{"b": 2}')])
         hook = make_json_codec(inner)
-        result = asyncio.run(hook(None, buf, buf, {"old_text": '{"a": 1}', "new_text": '{"b": 2}', "start": 0, "end": 1}))
+        result = asyncio.run(hook(None, old_buf, new_buf, {"start": 0, "end": 1}))
 
         self.assertTrue(result)
         self.assertEqual(len(calls), 1)
@@ -52,9 +55,10 @@ class TestMakeJsonCodecUnit(unittest.TestCase):
             calls.append(1)
             return True
 
-        buf = MockBuffer([MockLine('{"a": 1}')])
+        old_buf = MockBuffer([MockLine('{"a": 1}')])
+        new_buf = MockBuffer([MockLine("not json")])
         hook = make_json_codec(inner)
-        result = asyncio.run(hook(None, buf, buf, {"old_text": '{"a": 1}', "new_text": "not json", "start": 0, "end": 1}))
+        result = asyncio.run(hook(None, old_buf, new_buf, {"start": 0, "end": 1}))
 
         self.assertIsInstance(result, str)
         self.assertIn("not valid JSON", result)
@@ -64,9 +68,10 @@ class TestMakeJsonCodecUnit(unittest.TestCase):
         def inner(buf, old_json, new_json, patch):
             return True
 
-        buf = MockBuffer([MockLine("not json")])
+        old_buf = MockBuffer([MockLine("not json")])
+        new_buf = MockBuffer([MockLine('{"a": 2}')])
         hook = make_json_codec(inner)
-        result = asyncio.run(hook(None, buf, buf, {"old_text": "not json", "new_text": '{"a": 2}', "start": 0, "end": 1}))
+        result = asyncio.run(hook(None, old_buf, new_buf, {"start": 0, "end": 1}))
 
         self.assertIsInstance(result, str)
         self.assertIn("not valid JSON", result)
@@ -75,9 +80,10 @@ class TestMakeJsonCodecUnit(unittest.TestCase):
         def inner(buf, old_json, new_json, patch):
             return "nope"
 
-        buf = MockBuffer([MockLine('{"a": 1}')])
+        old_buf = MockBuffer([MockLine('{"a": 1}')])
+        new_buf = MockBuffer([MockLine('{"a": 2}')])
         hook = make_json_codec(inner)
-        result = asyncio.run(hook(None, buf, buf, {"old_text": '{"a": 1}', "new_text": '{"a": 2}', "start": 0, "end": 1}))
+        result = asyncio.run(hook(None, old_buf, new_buf, {"start": 0, "end": 1}))
 
         self.assertEqual(result, "nope")
 
@@ -85,9 +91,10 @@ class TestMakeJsonCodecUnit(unittest.TestCase):
         def inner(buf, old_json, new_json, patch):
             return False
 
-        buf = MockBuffer([MockLine('{"a": 1}')])
+        old_buf = MockBuffer([MockLine('{"a": 1}')])
+        new_buf = MockBuffer([MockLine('{"a": 2}')])
         hook = make_json_codec(inner)
-        result = asyncio.run(hook(None, buf, buf, {"old_text": '{"a": 1}', "new_text": '{"a": 2}', "start": 0, "end": 1}))
+        result = asyncio.run(hook(None, old_buf, new_buf, {"start": 0, "end": 1}))
 
         self.assertFalse(result)
 
@@ -95,9 +102,10 @@ class TestMakeJsonCodecUnit(unittest.TestCase):
         def inner(buf, old_json, new_json, patch):
             return list(patch) == []
 
-        buf = MockBuffer([MockLine('{"a": 1}')])
+        old_buf = MockBuffer([MockLine('{"a": 1}')])
+        new_buf = MockBuffer([MockLine('{"a": 1}')])
         hook = make_json_codec(inner)
-        result = asyncio.run(hook(None, buf, buf, {"old_text": '{"a": 1}', "new_text": '{"a": 1}', "start": 0, "end": 1}))
+        result = asyncio.run(hook(None, old_buf, new_buf, {"start": 0, "end": 1}))
 
         self.assertTrue(result)
 
@@ -106,18 +114,21 @@ class TestMakeJsonCodecUnit(unittest.TestCase):
             ops = {p["op"] for p in patch}
             return "remove" in ops and "add" in ops
 
-        buf = MockBuffer([MockLine('{"a": 1, "b": 2}')])
+        old_buf = MockBuffer([MockLine('{"a": 1, "b": 2}')])
+        new_buf = MockBuffer([MockLine('{"a": 1, "c": 3}')])
         hook = make_json_codec(inner)
-        result = asyncio.run(hook(None, buf, buf, {"old_text": '{"a": 1, "b": 2}', "new_text": '{"a": 1, "c": 3}', "start": 0, "end": 1}))
+        result = asyncio.run(hook(None, old_buf, new_buf, {"start": 0, "end": 1}))
 
         self.assertTrue(result)
 
-    def test_splice_preserves_prefix_and_suffix(self):
+    def test_replace_preserves_unrelated_keys(self):
+        """A whole-document replace keeps the keys the new text does not touch."""
         def inner(buf, old_json, new_json, patch):
-            return old_json == {"prefix": True} and new_json == {"prefix": True, "added": 1}
+            return old_json == {"prefix": True, "keep": 2} and new_json == {"prefix": True, "keep": 2, "added": 1}
 
-        buf = MockBuffer([MockLine('{"prefix": true}'), MockLine('{"keep": 2}')])
+        old_buf = MockBuffer([MockLine("{"), MockLine('"prefix": true,'), MockLine('"keep": 2'), MockLine("}")])
+        new_buf = MockBuffer([MockLine("{"), MockLine('"prefix": true,'), MockLine('"keep": 2,'), MockLine('"added": 1'), MockLine("}")])
         hook = make_json_codec(inner)
-        result = asyncio.run(hook(None, buf, buf, {"old_text": '{"prefix": true}', "new_text": '{"added": 1}', "start": 0, "end": 1}))
+        result = asyncio.run(hook(None, old_buf, new_buf, {"start": 0, "end": 5}))
 
         self.assertTrue(result)
