@@ -145,3 +145,33 @@ class TestTerminalMirror:
         with caplog.at_level(logging.DEBUG, logger="logohr.croner"):
             await logohr.log("croner", "error", "quiet")
         assert not any("quiet" in rec.message for rec in caplog.records)
+
+
+class TestAlertTargetPrecedence:
+    async def test_per_call_thread_wins(self, logohr, monkeypatch):
+        await logohr.log("croner", "error", "setup")  # creates the channel
+        await set_option(logohr, "croner", {"alert": "error", "thread": "channel-target"})
+        monkeypatch.setattr(logohr, "get_current_thread_id", lambda: "executing-thread")
+        logohr.notify_agent = AsyncMock()
+        await logohr.log("croner", "error", "msg", thread="owner-1")
+        logohr.notify_agent.assert_awaited_once_with(
+            "Log alert on channel 'croner': ERROR: msg", persistent_thread_id="owner-1"
+        )
+
+    async def test_channel_thread_is_the_fallback(self, logohr, monkeypatch):
+        await logohr.log("croner", "error", "setup")  # creates the channel
+        await set_option(logohr, "croner", {"alert": "error", "thread": "channel-target"})
+        monkeypatch.setattr(logohr, "get_current_thread_id", lambda: "executing-thread")
+        logohr.notify_agent = AsyncMock()
+        await logohr.log("croner", "error", "msg")
+        logohr.notify_agent.assert_awaited_once_with(
+            "Log alert on channel 'croner': ERROR: msg", persistent_thread_id="channel-target"
+        )
+
+    async def test_executing_thread_is_the_last_fallback(self, logohr, monkeypatch):
+        monkeypatch.setattr(logohr, "get_current_thread_id", lambda: "executing-thread")
+        logohr.notify_agent = AsyncMock()
+        await logohr.log("croner", "error", "msg")
+        logohr.notify_agent.assert_awaited_once_with(
+            "Log alert on channel 'croner': ERROR: msg", persistent_thread_id="executing-thread"
+        )

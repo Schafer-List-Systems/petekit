@@ -43,7 +43,7 @@ async def _spill_to_buffer(caller, value: Any) -> str:
     return buf_name
 
 
-class FunctionCaller(FunctionManager, Logohr, AgenticObject):
+class FunctionCaller(Logohr, FunctionManager, AgenticObject):
     """I can call registered functions by name.
     Large results are spilled to a temporary result buffer instead of being returned inline."""
 

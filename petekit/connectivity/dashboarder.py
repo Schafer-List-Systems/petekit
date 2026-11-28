@@ -1237,33 +1237,33 @@ async def _after_create_dashboard_server(
     # Derive the origin buffer name from the option buffer name.
     origin_name = _origin_name_from_option_buffer_name(option_buffer.name)
     if origin_name is None:
-        _logger.error(f"[Dashboarder] cannot derive origin from '{option_buffer.name}'")
+        await dashboarder.log("dashboarder", "error", f"cannot derive the origin buffer name from '{option_buffer.name}'")
         return
 
     # Resolve the origin buffer to read its content.
     origin_buffer = dashboarder.get_buffer(origin_name)
     if origin_buffer is None:
-        _logger.error(f"[Dashboarder] origin buffer '{origin_name}' not found")
+        await dashboarder.log("dashboarder", "error", f"the origin buffer '{origin_name}' was not found")
         return
 
     # Read the option buffer JSON for the server config and the server ID.
     try:
         server_config: dict[str, Any] = json.loads(option_buffer.get_text())
     except json.JSONDecodeError:
-        _logger.error(f"[Dashboarder] option buffer '{option_buffer.name}' is not valid JSON")
+        await dashboarder.log("dashboarder", "error", f"the option buffer '{option_buffer.name}' is not valid JSON")
         return
 
     # Get the server ID from the config. When omitted, the before_create hook created that ID.
     server_id = server_config.get("id")
     if server_id is None:
-        _logger.error(f"[Dashboarder] 'id' not found in '{option_buffer.name}'")
+        await dashboarder.log("dashboarder", "error", f"the option buffer '{option_buffer.name}' is missing the 'id' field")
         return
 
     # Open the HTTP server for this dashboard before registering the hooks.
     server_config["template"] = origin_name
     start_result = await serve_dashboard(dashboarder, server_config, server_id)
     if not isinstance(start_result, Dashboard):
-        _logger.error(f"[Dashboarder] failed to start server: {start_result}")
+        await dashboarder.log("dashboarder", "error", f"failed to start the dashboard server: {start_result}")
         return
 
     # Register the template refresh hook on the origin buffer to re-cache on update.
@@ -1295,19 +1295,19 @@ async def _after_drop_dashboard_server(
     try:
         server_config: dict[str, Any] = json.loads(option_buffer.get_text())
     except json.JSONDecodeError:
-        _logger.error(f"[Dashboarder] option buffer '{option_buffer.name}' is not valid JSON")
+        await dashboarder.log("dashboarder", "error", f"the option buffer '{option_buffer.name}' is not valid JSON")
         return
 
     # Guard that the server ID is present in the config.
     server_id = server_config.get("id")
     if server_id is None:
-        _logger.error(f"[Dashboarder] 'id' not found in '{option_buffer.name}'")
+        await dashboarder.log("dashboarder", "error", f"the option buffer '{option_buffer.name}' is missing the 'id' field")
         return
 
     # Derive the origin buffer name from the option buffer name.
     origin_name = _origin_name_from_option_buffer_name(option_buffer.name)
     if origin_name is None:
-        _logger.error(f"[Dashboarder] cannot derive origin from '{option_buffer.name}'")
+        await dashboarder.log("dashboarder", "error", f"cannot derive the origin buffer name from '{option_buffer.name}'")
         return
 
     # Unmount the GET and WS endpoints for this dashboard.
@@ -1321,7 +1321,7 @@ async def _after_drop_dashboard_server(
     # Resolve the origin buffer to unregister the hooks.
     origin_buffer = dashboarder.get_buffer(origin_name)
     if origin_buffer is None:
-        _logger.error(f"[Dashboarder] origin buffer '{origin_name}' not found")
+        await dashboarder.log("dashboarder", "error", f"the origin buffer '{origin_name}' was not found")
         return
 
     # Unregister the template hooks that were registered for this specific server.
@@ -1340,7 +1340,7 @@ async def _after_drop_dashboard_server(
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-class Dashboarder(FunctionCaller, BufferManager, AgenticObject):
+class Dashboarder(FunctionCaller, AgenticObject):
     """I am a dashboarder -- `doc:dashboarder` holds details.
     """
 

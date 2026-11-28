@@ -12,6 +12,7 @@ from typing import Any
 
 from peteos.oap.agentic_object import AgenticObject
 
+from petekit.log.logohr import Logohr
 from petekit.text.buffer_manager import AfterBufferDropped, AfterUpdateBuffer, Buffer, BufferManager, HookPoint
 
 
@@ -1415,13 +1416,13 @@ async def _after_update_config(
         new_config: dict[str, Any] = json.loads(new_config_text)
     except json.JSONDecodeError:
         # Validation already ran in _before_update_config; this is a safeguard.
-        _logger.error(f"[RAGer] config buffer has corrupted JSON: {new_buffer.name}")
+        await rager.log("rager", "error", f"the config buffer '{new_buffer.name}' has corrupted JSON")
         return
 
     # Guard: a buffer_pattern is required to know which buffers to track.
     # The BEFORE_UPDATE_CONFIG hook enforces this, but we guard here as a safeguard.
     if "buffer_pattern" not in new_config:
-        _logger.error(f"[RAGer] new config for '{new_buffer.name}' has no 'buffer_pattern'")
+        await rager.log("rager", "error", f"the config for '{new_buffer.name}' has no 'buffer_pattern'")
         return
 
     # Parse the old config; an empty dict is used when there was no prior buffer.
@@ -1461,7 +1462,7 @@ async def _after_update_config(
         # Delegate creation or reload to the helper; store the result in live memory.
         rag_index: RAGIndex | str = _create_or_load_index(rager, index_name, new_config)
         if isinstance(rag_index, str):
-            _logger.error(f"[RAGer] failed to create index '{index_name}': {rag_index}")
+            await rager.log("rager", "error", f"failed to create index '{index_name}': {rag_index}")
             return
         rager._rag_indexes[index_name] = rag_index
 
@@ -1646,14 +1647,14 @@ async def _after_update_query(
     # Load the query dictionary from the query buffer and config.
     query_dict = _get_query_dict(rager, query_buffer_name)
     if query_dict is None:
-        _logger.error(f"[RAGer] failed to load query for '{query_buffer_name}'")
+        await rager.log("rager", "error", f"failed to load the query for '{query_buffer_name}'")
         return
 
     # Get the RAGIndex object from the RAGer.
     index_name = _index_name_from_query(query_buffer_name)
     rag_index = rager._rag_indexes.get(index_name)
     if not rag_index:
-        _logger.error(f"[RAGer] RAGIndex '{index_name}' is not active")
+        await rager.log("rager", "error", f"the RAGIndex '{index_name}' is not active")
         return
 
     # Only pre-populate results if timing is eager.
@@ -1681,9 +1682,11 @@ async def _after_update_query(
     # An update of an eager query forces to create fresh results.
     query_result = _get_results_for_query(rager, rag_index, query_buffer_name)
     if not query_result.get("ok"):
-        _logger.error(
-            f"[RAGer] query execution failed for '{query_buffer_name}': "
-            f"{query_result.get('error', 'unknown')}"
+        await rager.log(
+            "rager",
+            "error",
+            f"the query execution failed for '{query_buffer_name}': "
+            f"{query_result.get('error', 'unknown')}",
         )
         return
 
@@ -1925,21 +1928,23 @@ async def _before_read_result(
     # Extract the index name from the query buffer name.
     index_name = _index_name_from_query(query_buffer_name)
     if index_name is None:
-        _logger.error(f"[RAGer] failed to extract index name from '{query_buffer_name}'")
+        await rager.log("rager", "error", f"failed to extract the index name from '{query_buffer_name}'")
         return None
 
     # Look up the live RAGIndex for this index.
     rag_index = rager._rag_indexes.get(index_name)
     if rag_index is None:
-        _logger.error(f"[RAGer] RAGIndex '{index_name}' is not active")
+        await rager.log("rager", "error", f"the RAGIndex '{index_name}' is not active")
         return None
 
     # Execute the query and get the results.
     query_result = _get_results_for_query(rager, rag_index, query_buffer_name)
     if not query_result["ok"]:
-        _logger.error(
-            f"[RAGer] query execution failed for '{query_buffer_name}': "
-            f"{query_result.get('error', 'unknown')}"
+        await rager.log(
+            "rager",
+            "error",
+            f"the query execution failed for '{query_buffer_name}': "
+            f"{query_result.get('error', 'unknown')}",
         )
         return None
 
@@ -1962,7 +1967,7 @@ async def _before_read_result(
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-class RAGer(BufferManager, AgenticObject):
+class RAGer(Logohr, AgenticObject):
     """I can index buffers and search them via a RAG system.
     `doc:rager` holds details.
     """

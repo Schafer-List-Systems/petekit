@@ -169,7 +169,7 @@ async def _create_log_buffers(buffer_manager: StreamBufferManager, channel: str)
         )
 
 
-class Logohr(StreamBufferManager, AgenticObject):
+class Logohr(StreamBufferManager):
     # """I give inheriting classes a per-channel log(): entries land in bounded,
     # time-indexed log streams that agents can read directly.
     # `doc:logohr` holds details.
@@ -197,13 +197,24 @@ class Logohr(StreamBufferManager, AgenticObject):
             lambda bm, old, new, args: _guard_log_option(bm, new, args),
         )
 
-    async def log(self, channel: str, severity: str, message: str) -> None:
+    async def log(
+        self,
+        channel: str,
+        severity: str,
+        message: str,
+        thread: str | None = None,
+    ) -> None:
         """Append an entry to the channel's log stream, honoring its configuration.
 
         Creates the log buffer, its [log] option buffer, and its [stream] option
         buffer on first use. Entries below the configured severity threshold are
         dropped; entries at or above the alert threshold also notify the agent;
         with terminal enabled the entry is mirrored to the standard logging module.
+
+        The `thread` argument names the owner of the process that produced the
+        entry -- the alert target for it. Classes running background work pass
+        the owner they captured at setup; callers inside a session omit it and
+        the executing thread is used.
         """
         # Normalize the severity -- unknown names are a programming error.
         severity = severity.lower()
@@ -243,19 +254,20 @@ class Logohr(StreamBufferManager, AgenticObject):
         if config.get("terminal"):
             logging.getLogger(f"logohr.{channel}").log(_STDLIB_LEVELS[severity], message)
 
-        # Alert: the causing agent is notified when an entry at or above the
-        # alert threshold is recorded. The threshold defaults to error, so a
-        # recorded error notifies the agent that caused it. Anything that
-        # blocks the alert simply returns: this is the last step of log().
+        # Alert: the owner of the process that produced the entry is notified
+        # when an entry at or above the alert threshold is recorded. The
+        # threshold defaults to error, so a recorded error notifies the agent
+        # that caused it. Anything that blocks the alert simply returns: this
+        # is the last step of log().
         alert = config.get("alert") or "error"
         alert_level = _SEVERITY_LEVELS.get(str(alert).lower(), _SEVERITY_LEVELS["error"])
         if _SEVERITY_LEVELS[severity] < alert_level:
             return
 
-        # The target is the thread that caused the entry -- resolved here,
-        # where an alert is actually going out -- unless the option configures
-        # an explicit persistent thread.
-        target = config.get("thread") or self.get_current_thread_id()
+        # The target is the owner of the message -- resolved here, where an
+        # alert is actually going out. The per-call owner wins over the
+        # channel default, and the executing thread is the last fallback.
+        target = thread or config.get("thread") or self.get_current_thread_id()
         if target is None:
             _logger.error(
                 f"[log] alert on channel '{channel}' has no resolvable thread -- not delivered"

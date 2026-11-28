@@ -520,7 +520,7 @@ async def evaluate_condition(
 # StreamRouter class                                                           #
 # -------------------------------------------------------------------------------------------------------------------- #
 
-class StreamRouter(FunctionManager, StreamBufferManager, AgenticObject):
+class StreamRouter(StreamBufferManager, FunctionManager, AgenticObject):
     """I can route appended text on streams conditionally to different output streams by creating routing table option buffers.
     "doc:stream_router" holds details.
     """

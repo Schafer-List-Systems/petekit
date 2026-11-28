@@ -13,8 +13,10 @@ from peteos.oap.agentic_object import AgenticObject
 from peteos.sandbox import SandboxBuilder
 
 from petekit.function.function_manager import FunctionManager, _check_signatures_compatible
+from petekit.text.option_buffer_manager import OptionBufferManager
 from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint, AfterBufferDropped, AfterUpdateBuffer, BeforeDropBuffer, BeforeUpdateBuffer, _get_persistence_dir
-from petekit.text.option_buffer_manager import OptionBufferManager, _origin_name_from_option_buffer_name
+from petekit.text.option_buffer_manager import _origin_name_from_option_buffer_name
+from petekit.log.logohr import Logohr
 
 _CODE_BUFFER_PREFIX = "system:code:"
 _CODE_BUFFER_SUFFIX = "[python]"
@@ -464,32 +466,32 @@ async def _after_update_code_option(
     try:
         config = json.loads(new_buffer.get_text())
     except json.JSONDecodeError as e:
-        _logger.error(f"[_after_update_code_option] option buffer is not valid JSON: {e.msg} — buffer: {new_buffer.name}")
+        await compiler.log("function_compiler", "error", f"option buffer is not valid JSON: {e.msg} — buffer: {new_buffer.name}")
         return None
 
     # Derive the origin buffer name from the option buffer configuration.
     origin_name = _origin_name_from_option_buffer_name(new_buffer.name)
     if not origin_name:
-        _logger.error(f"[_after_update_code_option] option buffer is missing 'origin' field: {new_buffer.name}")
+        await compiler.log("function_compiler", "error", f"option buffer is missing 'origin' field: {new_buffer.name}")
         return None
 
     # Get the origin buffer.
     origin_buffer = compiler.get_buffer(origin_name)
     if origin_buffer is None:
-        _logger.error(f"[_after_update_code_option] origin buffer not found: {origin_name}")
+        await compiler.log("function_compiler", "error", f"origin buffer not found: {origin_name}")
         return None
 
     # Extract the source code from the origin buffer.
     source = origin_buffer.get_text()
     if not source.strip():
-        _logger.error(f"[_after_update_code_option] origin buffer is empty: {origin_name}")
+        await compiler.log("function_compiler", "error", f"origin buffer is empty: {origin_name}")
         return None
 
     # Validate and compile -- raises on any error.
     try:
         func_name, proxy = _compile_function(compiler, source)
     except ValueError as e:
-        _logger.error(f"[_after_update_code_option] compile failed for '{origin_name}': {e}")
+        await compiler.log("function_compiler", "error", f"compile failed for '{origin_name}': {e}")
         return None
 
     # Determine whether this is an initial registration or an update.
@@ -498,7 +500,7 @@ async def _after_update_code_option(
     if old_buffer is None:
         hook_error = await _register_function_with_hooks(compiler, proxy, function_name, origin_buffer, origin_name)
         if hook_error is not None:
-            _logger.error(f"[_after_update_code_option] {hook_error}")
+            await compiler.log("function_compiler", "error", f"{hook_error}")
         return None
 
     # Try to retrieve the old config to check whether this is an update.
@@ -507,7 +509,7 @@ async def _after_update_code_option(
     except json.JSONDecodeError:
         hook_error = await _register_function_with_hooks(compiler, proxy, function_name, origin_buffer, origin_name)
         if hook_error is not None:
-            _logger.error(f"[_after_update_code_option] {hook_error}")
+            await compiler.log("function_compiler", "error", f"{hook_error}")
         return None
 
 
@@ -571,38 +573,38 @@ async def _after_update_code(
     # Get the config buffer and reject when it is absent.
     config_buffer = compiler.get_buffer(config_buffer_name)
     if config_buffer is None:
-        _logger.error(f"[_after_update_code] config buffer not found: {config_buffer_name}")
+        await compiler.log("function_compiler", "error", f"config buffer not found: {config_buffer_name}")
         return None
 
     # Parse the config from the config buffer.
     config = _get_code_config(config_buffer)
     if isinstance(config, str):
-        _logger.error(f"[_after_update_code] could not read config: {config}")
+        await compiler.log("function_compiler", "error", f"could not read config: {config}")
         return None
 
     # Retrieve the function name from the config.
     func_name = config.get("function_name")
     if not func_name:
-        _logger.error(f"[_after_update_code] config is missing 'function_name': {config_buffer_name}")
+        await compiler.log("function_compiler", "error", f"config is missing 'function_name': {config_buffer_name}")
         return None
 
     # Extract the updated source from the buffer.
     source = new_buffer.get_text()
     if not source.strip():
-        _logger.error(f"[_after_update_code] source buffer is empty: {new_buffer.name}")
+        await compiler.log("function_compiler", "error", f"source buffer is empty: {new_buffer.name}")
         return None
 
     # Compile the source to get the new proxy.
     try:
         _func_name, proxy = _compile_function(compiler, source, buffer_name=new_buffer.name)
     except ValueError as e:
-        _logger.error(f"[_after_update_code] compile failed for '{func_name}': {e}")
+        await compiler.log("function_compiler", "error", f"compile failed for '{func_name}': {e}")
         return None
 
     # Update the registered callable with the newly compiled proxy.
     update_result = await compiler.update_registered_function(proxy, func_name)
     if not update_result.get("ok"):
-        _logger.error(f"[_after_update_code] update failed for '{func_name}': {update_result.get('error')}")
+        await compiler.log("function_compiler", "error", f"update failed for '{func_name}': {update_result.get('error')}")
 
 
 async def _before_drop_code(
@@ -651,25 +653,25 @@ async def _after_drop_code(
     # Get the config buffer.
     config_buffer = compiler.get_buffer(config_buffer_name)
     if config_buffer is None:
-        _logger.error(f"[_after_drop_code] config buffer not found: {config_buffer_name}")
+        await compiler.log("function_compiler", "error", f"config buffer not found: {config_buffer_name}")
         return None
 
     # Parse the config from the config buffer.
     config = _get_code_config(config_buffer)
     if isinstance(config, str):
-        _logger.error(f"[_after_drop_code] could not read config: {config}")
+        await compiler.log("function_compiler", "error", f"could not read config: {config}")
         return None
 
     # Retrieve the function name from the config.
     func_name = config.get("function_name")
     if not func_name:
-        _logger.error(f"[_after_drop_code] config is missing 'function_name': {config_buffer_name}")
+        await compiler.log("function_compiler", "error", f"config is missing 'function_name': {config_buffer_name}")
         return None
 
     # Unregister the function from the function manager.
     unregister_result = await compiler.unregister_function(func_name)
     if not unregister_result.get("ok"):
-        _logger.error(f"[_after_drop_code] unregister failed for '{func_name}': {unregister_result.get('error')}")
+        await compiler.log("function_compiler", "error", f"unregister failed for '{func_name}': {unregister_result.get('error')}")
         return None
 
     _logger.info(f"[>>] '{func_name}' unregistered after buffer drop")
@@ -710,19 +712,19 @@ async def _after_drop_code_option(
     # Parse the config from the option buffer.
     config = _get_code_config(buffer)
     if isinstance(config, str):
-        _logger.error(f"[_after_drop_code_option] could not read config: {config}")
+        await compiler.log("function_compiler", "error", f"could not read config: {config}")
         return None
 
     # Retrieve the function name from the config.
     func_name = config.get("function_name")
     if not func_name:
-        _logger.error(f"[_after_drop_code_option] config is missing 'function_name'")
+        await compiler.log("function_compiler", "error", f"config is missing 'function_name'")
         return None
 
     # Derive the origin buffer name from the option buffer name.
     origin_name = _origin_name_from_option_buffer_name(buffer.name)
     if origin_name is None:
-        _logger.error(f"[_after_drop_code_option] cannot derive origin from '{buffer.name}'")
+        await compiler.log("function_compiler", "error", f"cannot derive origin from '{buffer.name}'")
         return None
 
     # Get the origin buffer to remove the hooks from it.
@@ -737,7 +739,7 @@ async def _after_drop_code_option(
     # Unregister the function from the function manager.
     unregister_result = await compiler.unregister_function(func_name)
     if not unregister_result.get("ok"):
-        _logger.error(f"[_after_drop_code_option] unregister failed for '{func_name}': {unregister_result.get('error')}")
+        await compiler.log("function_compiler", "error", f"unregister failed for '{func_name}': {unregister_result.get('error')}")
         return None
 
     _logger.info(f"[>>] '{func_name}' unregistered and hooks removed after option buffer drop")
@@ -842,7 +844,7 @@ async def _on_code_created(
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-class FunctionCompiler(FunctionManager, OptionBufferManager, AgenticObject):
+class FunctionCompiler(Logohr, OptionBufferManager, FunctionManager, AgenticObject):
     """I compile Python source-code strings into live callable functions.
     "doc:function_compiler" holds details.
     """

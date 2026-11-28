@@ -605,13 +605,13 @@ async def _after_update_config(
     if old_buffer is not None:
         old_config = _read_config(old_buffer)
         if isinstance(old_config, str):
-            _logger.error(f"[MCPClient] failed to parse old config: {old_config}")
+            await self.log("mcp_client", "error", f"failed to parse the old config: {old_config}")
             return None
 
     # Parse the new config buffer; abort if it is corrupt.
     new_config = _read_config(new_buffer)
     if isinstance(new_config, str):
-        _logger.error(f"[MCPClient] failed to parse config: {new_config}")
+        await self.log("mcp_client", "error", f"failed to parse the config: {new_config}")
         return None
 
     # Derive the connection name from the buffer name.
