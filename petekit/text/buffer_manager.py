@@ -381,9 +381,9 @@ async def _restore_create_buffers(self: BufferManager) -> None:
     # Sort by creation time so that buffers are restored oldest first.
     valid_manifests.sort(key=lambda x: x[0])
 
-    # Restore each buffer from its manifest — oldest first. The per-buffer persists
+    # Restore each buffer from its manifest -- oldest first. The per-buffer persists
     # update the in-memory manifest; the file write is deferred to once after the
-    # loop — an O(n) manifest write per creation is O(n²) overall.
+    # loop -- an O(n) manifest write per creation is O(n^2) overall.
     self._defer_manifest_write = True
     try:
         total_manifest_entries = len(valid_manifests)
@@ -393,7 +393,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
             created_at = meta.get("created_at")
             modified_at = meta.get("modified_at")
 
-            # Guard: skip if the content file is absent — nothing to restore.
+            # Guard: skip if the content file is absent -- nothing to restore.
             content_path = dir / name
             if not content_path.exists():
                 continue
@@ -409,7 +409,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
             try:
                 await _create_buffer_implementation(self, name, text, False, metadata)
             except Exception as e:
-                # Best-effort: non-critical restore — log and continue.
+                # Best-effort: non-critical restore -- log and continue.
                 logging.warning(f"[_restore_create_buffers] failed to restore buffer '{name}': {e}")
                 continue
 
@@ -417,7 +417,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
     finally:
         self._defer_manifest_write = False
 
-    # Flush the manifest once — hooks fired during restoration may have created
+    # Flush the manifest once -- hooks fired during restoration may have created
     # or updated buffers, so the in-memory manifest is authoritative here.
     _write_manifest(self)
 
@@ -504,9 +504,9 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
         "modified_at": buffer.modified_at,
     }
 
-    # Update the global manifest on disk — deferred while a bulk restore is in
+    # Update the global manifest on disk -- deferred while a bulk restore is in
     # flight: the in-memory manifest is current, and _restore_create_buffers
-    # flushes it once after the last buffer. Content files are always written —
+    # flushes it once after the last buffer. Content files are always written --
     # they are the durable per-buffer data.
     if not bm._defer_manifest_write:
         _write_manifest(bm)
@@ -969,7 +969,7 @@ class BufferManager(AgenticObject):
 
     # Set while the restore hook bulk-restores buffers: the in-memory manifest is
     # current throughout, and the manifest file is flushed once after the last
-    # buffer instead of once per buffer — an O(n) write per creation is O(n²) overall.
+    # buffer instead of once per buffer -- an O(n) write per creation is O(n^2) overall.
     _defer_manifest_write = False
 
     def __init__(self, **kwargs: Any) -> None:

@@ -256,3 +256,103 @@ class TestTimeBasedContextProtection:
         result = await sbm.read_buffer("big", start=0.0, end=100.0)
         assert result["ok"]
         assert len(result["content"]) > 8000
+
+
+class TestStreamWindow:
+    async def test_default_window_truncates_prefix(self, sbm):
+        # 1000 content lines plus the empty in-progress line; the append merges
+        # into that line and adds its own, leaving 1002 -- two lines over the
+        # default window of 1000, so the two oldest lines are cut.
+        await sbm.create_stream_buffer("s", text="")
+        buf = sbm.get_buffer("s")
+        buf.lines = [
+            BufferEntry(data=(f"line {i}" if i < 1000 else ""), modified_at=float(i))
+            for i in range(1001)
+        ]
+        await sbm.write_buffer("s", "new\n")
+        buf = sbm.get_buffer("s")
+        assert len(buf.lines) == 1000
+        assert buf.lines[0].data == "line 2"
+        assert buf.lines[-2].data == "new"
+        assert buf.lines[-1].data == ""
+
+    async def test_configured_window_truncates_prefix(self, sbm):
+        await sbm.create_buffer("s5", text="1\n2\n3\n4\n5\n")
+        await sbm.create_buffer("s5[stream]", text='{"window": 5}')
+        await sbm.write_buffer("s5", "6\n")
+        buf = sbm.get_buffer("s5")
+        assert len(buf.lines) == 5
+        assert buf.get_text() == "3\n4\n5\n6\n"
+
+    async def test_window_change_takes_effect_immediately(self, sbm):
+        await sbm.create_buffer("s5", text="1\n2\n3\n4\n5\n")
+        await sbm.create_buffer("s5[stream]", text='{"window": 10}')
+        await sbm.write_buffer("s5", "6\n")
+        assert len(sbm.get_buffer("s5").lines) == 7
+        # Shrinking the window applies to the very next write -- the hook reads
+        # the option buffer on every update.
+        await sbm.create_buffer("s5[stream]", text='{"window": 3}', overwrite=True)
+        await sbm.write_buffer("s5", "7\n")
+        buf = sbm.get_buffer("s5")
+        assert len(buf.lines) == 3
+        assert buf.get_text() == "6\n7\n"
+
+    async def test_truncated_stream_still_ends_with_newline(self, sbm):
+        await sbm.create_buffer("s5", text="1\n2\n3\n4\n5\n")
+        await sbm.create_buffer("s5[stream]", text='{"window": 5}')
+        await sbm.write_buffer("s5", "6\n")
+        assert sbm.get_buffer("s5").get_text().endswith("\n")
+
+    async def test_append_only_still_enforced_with_window(self, sbm):
+        await sbm.create_buffer("s5", text="1\n2\n3\n4\n5\n")
+        await sbm.create_buffer("s5[stream]", text='{"window": 5}')
+        result = await sbm.edit_buffer("s5", "3", "X")
+        assert not result["ok"]
+        assert "append-only" in result["error"]
+
+    async def test_time_reads_work_on_windowed_stream(self, sbm):
+        await sbm.create_buffer("s5", text="1\n2\n3\n4\n5\n")
+        await sbm.create_buffer("s5[stream]", text='{"window": 5}')
+        await sbm.write_buffer("s5", "6\n")
+        result = await sbm.read_buffer("s5", start=-10.0)
+        assert result["ok"]
+
+
+class TestStreamWindowValidation:
+    async def test_valid_window_allowed(self, sbm):
+        await sbm.create_buffer("origin", text="data")
+        result = await sbm.create_buffer("origin[stream]", text='{"window": 5}')
+        assert result["ok"]
+
+    async def test_empty_content_allowed(self, sbm):
+        await sbm.create_buffer("origin", text="data")
+        result = await sbm.create_buffer("origin[stream]", text="")
+        assert result["ok"]
+
+    async def test_zero_window_rejected(self, sbm):
+        await sbm.create_buffer("origin", text="data")
+        result = await sbm.create_buffer("origin[stream]", text='{"window": 0}')
+        assert not result["ok"]
+        assert "positive integer" in result["error"]
+
+    async def test_negative_window_rejected(self, sbm):
+        await sbm.create_buffer("origin", text="data")
+        result = await sbm.create_buffer("origin[stream]", text='{"window": -3}')
+        assert not result["ok"]
+
+    async def test_non_int_window_rejected(self, sbm):
+        await sbm.create_buffer("origin", text="data")
+        result = await sbm.create_buffer("origin[stream]", text='{"window": "abc"}')
+        assert not result["ok"]
+
+    async def test_non_object_content_rejected(self, sbm):
+        await sbm.create_buffer("origin", text="data")
+        result = await sbm.create_buffer("origin[stream]", text='["a", "b"]')
+        assert not result["ok"]
+        assert "JSON object" in result["error"]
+
+    async def test_invalid_json_rejected(self, sbm):
+        await sbm.create_buffer("origin", text="data")
+        result = await sbm.create_buffer("origin[stream]", text="{not json")
+        assert not result["ok"]
+        assert "valid JSON" in result["error"]

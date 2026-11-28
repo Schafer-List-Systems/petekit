@@ -183,7 +183,7 @@ class TestRegisterOriginCascadeDrop:
         # Check the hook name embeds the option buffer name.
         assert "STREAM[notifications]" in hook_name
 
-        # Invoke the registered hook — it is async and must be awaited, and the
+        # Invoke the registered hook -- it is async and must be awaited, and the
         # cascade drop itself is an awaitable call on the manager.
         buffer_manager.reset_mock()
         buffer_manager.get_buffer.side_effect = lambda name: (
@@ -243,7 +243,7 @@ class TestRegisterOriginCascadeDrop:
         drop_hook_fn = stream_mock.register_hook.call_args[0][2]
         await drop_hook_fn(buffer_manager, stream_mock, {})
 
-        # STREAM[notifications] should be dropped — and it is the only target:
+        # STREAM[notifications] should be dropped -- and it is the only target:
         # the hook drops the direct option, not nested ones.
         dropped_names = [c.args[0] for c in buffer_manager.drop_buffer.await_args_list]
         assert dropped_names == ["STREAM[notifications]"]
@@ -311,7 +311,7 @@ class TestOptionBufferInvariants:
         await obm.create_buffer("origin[notes][more]", text="{}")
         await obm.drop_buffer("origin")
         # Dropping the origin cascades to origin[notes], whose own drop cascades
-        # to origin[notes][more] — one hop per hook, chained.
+        # to origin[notes][more] -- one hop per hook, chained.
         assert obm.get_buffer("origin[notes]") is None
         assert obm.get_buffer("origin[notes][more]") is None
 
