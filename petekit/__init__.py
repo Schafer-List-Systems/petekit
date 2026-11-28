@@ -24,6 +24,7 @@ from petekit.image import (
     DiskImageLoader,
     WebCapture,
 )
+from petekit.log import Logohr
 from petekit.reflection import SelfReflector
 from petekit.function import FunctionCaller, FunctionCompiler, FunctionManager, MCPClient
 from petekit.connectivity import Dashboarder, IMAPer, Mailer
@@ -60,6 +61,7 @@ __all__ = [
     "FunctionCompiler",
     "FunctionManager",
     "IMAPer",
+    "Logohr",
     "Mailer",
     "RAGer",
     "MCPClient",

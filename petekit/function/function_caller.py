@@ -10,6 +10,7 @@ from peteos.oap.agentic_object import AgenticObject
 from peteos.utils.serialization import serialize
 
 from petekit.function.function_manager import FunctionManager
+from petekit.log.logohr import Logohr
 from petekit.text.buffer_manager import BufferManager
 
 _CALL_RESULT_BUFFER_NAME_BASE = "tmp:call:"
@@ -42,7 +43,7 @@ async def _spill_to_buffer(caller, value: Any) -> str:
     return buf_name
 
 
-class FunctionCaller(FunctionManager, AgenticObject):
+class FunctionCaller(FunctionManager, Logohr, AgenticObject):
     """I can call registered functions by name.
     Large results are spilled to a temporary result buffer instead of being returned inline."""
 
@@ -82,10 +83,22 @@ class FunctionCaller(FunctionManager, AgenticObject):
             if pname not in call_kwargs:
                 return {"ok": False, "error": f"Missing required argument '{pname}' for '{name}'."}
 
-        # Call and await — non-usage exceptions propagate.
-        result = func(**call_kwargs)
-        if inspect.iscoroutine(result):
-            result = await result
+        # Call and await — awaitable results are awaited. An exception from the
+        # function is logged to the channel and returned as a structured error:
+        # the causing agent is alerted through the log's alert threshold.
+        try:
+            result = func(**call_kwargs)
+            if inspect.iscoroutine(result):
+                result = await result
+        except Exception as e:
+            # Collapse whitespace so the entry stays a single stream line.
+            detail = " ".join(f"{type(e).__name__}: {e}".split())
+            await self.log("function_caller", "error", f"Function '{name}' raised {detail}")
+            return {"ok": False, "error": f"Function '{name}' raised {type(e).__name__}: {e}"}
+
+        # Audit: successful calls are logged at info -- dropped by the default
+        # severity filter, recorded when the channel is configured verbose.
+        await self.log("function_caller", "info", f"Function '{name}' completed")
 
         # Spill to a buffer if the serialized result is too large; otherwise return inline.
         result_str = serialize(result)
