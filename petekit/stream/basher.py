@@ -86,6 +86,15 @@ Read the `<origin>:status` buffer. It contains JSON:
 
 When the process exits, `running` becomes `false` and `exit_code` is set.
 
+### Re-run a finished process
+
+Touch the `<origin>[bash]` option buffer (e.g., do a no-op write to it) to
+start a new run after the process finished. The script is re-read from the
+origin buffer, so script edits take effect on the next run. The stdout,
+stderr, and stdin streams are kept: new output appends below a
+`--- respawned ---` separator, so previous results stay readable. Touching
+while the process is still running is rejected.
+
 ### Stop a process
 
 **Option 1** — Drop the option buffer `<origin>[bash]`. The process is terminated
@@ -229,15 +238,32 @@ async def _bash_read_loop(basher, handle: BashHandle) -> None:
         # Clean up: mark the handle closed, reap the subprocess, refresh the processes listing.
         handle.closed = True
         if handle.process:
-            handle.exit_code = handle.process.returncode
+            # A cancelled read loop leaves the subprocess running -- terminate it so the reap returns.
+            if handle.process.returncode is None:
+                handle.process.terminate()
             try:
                 await handle.process.wait()
             except asyncio.CancelledError:
-                pass
+                handle.process.kill()
+            handle.exit_code = handle.process.returncode
 
         else:
             handle.exit_code = None
-        
+
+        # Publish the final state to the status buffer so hooks can react to completion.
+        # Skip when a respawn already replaced this handle -- the new run owns the status now.
+        if basher.bash_processes.get(handle.title) is handle:
+            status_content = json.dumps(
+                {
+                    "pid": handle.process.pid if handle.process else None,
+                    "title": handle.title,
+                    "running": False,
+                    "exit_code": handle.exit_code,
+                },
+                indent=2,
+            ) + "\n"
+            await basher.create_buffer(handle.status_buffer, text=status_content, overwrite=True)
+
         await _refresh_bash_processes_buffer(basher)
 
 
@@ -366,10 +392,10 @@ async def after_create_bash_buffer(
     handle.task = asyncio.create_task(_bash_read_loop(basher, handle))
 
     # Seed the status buffer and refresh the system process list.
-    status_content = (
-        f'{{"pid": {process.pid}, "title": {title!r}, '
-        f'"command": {command!r}, "running": true, "exit_code": null}}\n'
-    )
+    status_content = json.dumps(
+        {"pid": process.pid, "title": title, "command": command, "running": True, "exit_code": None},
+        indent=2,
+    ) + "\n"
     await basher.create_buffer(status_name, text=status_content)
     await _refresh_bash_processes_buffer(basher)
     return None
@@ -474,31 +500,23 @@ async def _before_create_bash_option(
     return None
 
 
-async def _after_create_bash_option(
+async def _spawn_bash_process(
     basher: Basher,
-    buffer: Buffer,
-    args: dict[str, Any],
+    origin_name: str,
+    script: str,
+    respawn: bool = False,
 ) -> str | None:
-    """AFTER_CREATE_BUFFER hook for [bash] option buffers -- spawn the process and wire hooks."""
-    # Derive the origin buffer name from the option buffer name.
-    origin_name = _origin_name_from_option_buffer_name(buffer.name)
-    if not origin_name:
-        _logger.error(f"[_after_create_bash_option] cannot derive origin from '{buffer.name}'")
-        return None
+    """Fork the subprocess for an origin script and wire its stream buffers.
 
+    Called from the AFTER_CREATE hook on first start and from the AFTER_UPDATE
+    hook on respawn. The stdout/stderr/stdin streams survive a respawn -- new
+    output appends below a separator line, so previous results stay readable.
+    Returns an error string on failure, None on success.
+    """
     # Guard: do not spawn if a process for this origin is already running.
-    if origin_name in basher.bash_processes:
-        return f"[_after_create_bash_option] process for '{origin_name}' is already running"
-
-    # Read the script from the origin buffer.
-    origin_buffer = basher.get_buffer(origin_name)
-    if origin_buffer is None:
-        _logger.error(f"[_after_create_bash_option] origin buffer '{origin_name}' not found")
-        return None
-
-    # Extract the script and derive the title from the origin buffer name.
-    script = origin_buffer.get_text().strip()
-    title = origin_name
+    existing = basher.bash_processes.get(origin_name)
+    if existing is not None and not existing.closed:
+        return f"process for '{origin_name}' is already running"
 
     # Derive the four sub-buffer names from the origin buffer name.
     stdin_name = f"{origin_name}:stdin"
@@ -506,10 +524,14 @@ async def _after_create_bash_option(
     stderr_name = f"{origin_name}:stderr"
     status_name = f"{origin_name}:status"
 
-    # Create the three stream buffers for stdout, stderr, and stdin.
-    await basher.create_stream_buffer(stdin_name)
-    await basher.create_stream_buffer(stdout_name)
-    await basher.create_stream_buffer(stderr_name)
+    # Create the three stream buffers -- on respawn they exist and keep the previous run's output.
+    for buf_name in (stdin_name, stdout_name, stderr_name):
+        if basher.get_buffer(buf_name) is None:
+            await basher.create_stream_buffer(buf_name)
+
+    # Mark the run boundary on respawn -- the previous run's output stays readable above the separator.
+    if respawn:
+        await basher.write_buffer(stdout_name, "\n--- respawned ---\n")
 
     # Get the stdin buffer to attach the forward hook.
     stdin_buf = basher.get_buffer(stdin_name)
@@ -517,7 +539,7 @@ async def _after_create_bash_option(
         await basher.drop_buffer(stdin_name)
         await basher.drop_buffer(stdout_name)
         await basher.drop_buffer(stderr_name)
-        return f"[_after_create_bash_option] stdin buffer '{stdin_name}' not found after creation"
+        return f"stdin buffer '{stdin_name}' not found after creation"
 
     # Register: attach AFTER_UPDATE_BUFFER on stdin to forward writes to the process.
     async def _bash_forward(
@@ -527,10 +549,10 @@ async def _after_create_bash_option(
         inner_args: dict[str, Any],
     ) -> str | None:
         appended_text = new_buffer.get_text(start=len(old_buffer) - 1)
-        return await _bash_send_hook(basher, title, appended_text)
+        return await _bash_send_hook(basher, origin_name, appended_text)
 
     # Register AFTER_UPDATE_BUFFER on stdin to forward writes to the process.
-    stdin_buf.register_hook(HookPoint.AFTER_UPDATE_BUFFER, "bash_send", _bash_forward)
+    stdin_buf.register_hook(HookPoint.AFTER_UPDATE_BUFFER, "bash_send", _bash_forward, overwrite_existing=True)
 
     # Launch the subprocess with connected stdin/stdout/stderr pipes.
     process: asyncio.subprocess.Process | None = None
@@ -545,11 +567,11 @@ async def _after_create_bash_option(
             cwd=None,
         )
     except Exception as e:
-        return f"[_after_create_bash_option] failed to start process: {e}"
+        return f"failed to start process: {e}"
 
     # Register: store the handle, start the read loop, and refresh the processes listing.
     handle = BashHandle(
-        title=title,
+        title=origin_name,
         command=script,
         origin=origin_name,
         process=process,
@@ -561,16 +583,109 @@ async def _after_create_bash_option(
     basher.bash_processes[origin_name] = handle
     handle.task = asyncio.create_task(_bash_read_loop(basher, handle))
 
-    # Seed the status buffer and refresh the system process list.
-    status_content = (
-        f'{{"pid": {process.pid}, "title": "{title}", '
-        f'"running": true, "exit_code": null}}\n'
-    )
-    await basher.create_buffer(status_name, text=status_content)
+    # Seed the status buffer with the new process state -- overwrite covers the respawn case.
+    status_content = json.dumps(
+        {"pid": process.pid, "title": origin_name, "running": True, "exit_code": None},
+        indent=2,
+    ) + "\n"
+    await basher.create_buffer(status_name, text=status_content, overwrite=True)
     await _refresh_bash_processes_buffer(basher)
 
     # Confirm successful registration.
-    _logger.info(f"[>>] process '{title}' started, stdin/stdout/stderr/status buffers created")
+    _logger.info(f"[>>] process '{origin_name}' started, stdin/stdout/stderr/status buffers created")
+    return None
+
+
+async def _after_create_bash_option(
+    basher: Basher,
+    buffer: Buffer,
+    args: dict[str, Any],
+) -> str | None:
+    """AFTER_CREATE_BUFFER hook for [bash] option buffers -- spawn the process and wire hooks."""
+    # Derive the origin buffer name from the option buffer name.
+    origin_name = _origin_name_from_option_buffer_name(buffer.name)
+    if not origin_name:
+        _logger.error(f"[_after_create_bash_option] cannot derive origin from '{buffer.name}'")
+        return None
+
+    # Read the script from the origin buffer.
+    origin_buffer = basher.get_buffer(origin_name)
+    if origin_buffer is None:
+        _logger.error(f"[_after_create_bash_option] origin buffer '{origin_name}' not found")
+        return None
+
+    # Extract the script and fork the process.
+    script = origin_buffer.get_text().strip()
+    error = await _spawn_bash_process(basher, origin_name, script, respawn=False)
+    if error:
+        return f"[_after_create_bash_option] {error}"
+    return None
+
+
+async def _before_update_bash_option(
+    basher: Basher,
+    old_buffer: Buffer | None,
+    new_buffer: Buffer,
+    args: dict[str, Any],
+) -> str | None:
+    """BEFORE_UPDATE_BUFFER hook for [bash] option buffers -- validate the touch.
+
+    Rejects invalid JSON and blocks updates while the process is still running.
+    A finished (or never-started) process passes -- the AFTER hook respawns it.
+    """
+    # Parse the JSON config from the option buffer.
+    try:
+        json.loads(new_buffer.get_text())
+    except json.JSONDecodeError as e:
+        return f"[_before_update_bash_option] option buffer is not valid JSON: {e}"
+
+    # Derive the origin buffer name from the option buffer name.
+    origin_name = _origin_name_from_option_buffer_name(new_buffer.name)
+    if not origin_name:
+        return f"[_before_update_bash_option] cannot derive origin from '{new_buffer.name}'"
+
+    # Guard: a running process blocks the update -- one process per script at a time.
+    handle = basher.bash_processes.get(origin_name)
+    if handle is not None and not handle.closed:
+        return f"[_before_update_bash_option] process '{origin_name}' is still running -- drop the option buffer to stop it"
+
+    return None
+
+
+async def _after_update_bash_option(
+    basher: Basher,
+    old_buffer: Buffer | None,
+    new_buffer: Buffer,
+    args: dict[str, Any],
+) -> str | None:
+    """AFTER_UPDATE_BUFFER hook for [bash] option buffers -- respawn a finished process on touch.
+
+    The script is re-read from the origin buffer, so script edits take effect on
+    the next run. A running process is left alone -- the before hook blocks that
+    path already.
+    """
+    # Derive the origin buffer name from the option buffer name.
+    origin_name = _origin_name_from_option_buffer_name(new_buffer.name)
+    if not origin_name:
+        _logger.error(f"[_after_update_bash_option] cannot derive origin from '{new_buffer.name}'")
+        return None
+
+    # Guard: never touch a running process.
+    handle = basher.bash_processes.get(origin_name)
+    if handle is not None and not handle.closed:
+        return None
+
+    # Respawn: the process is finished or was never started -- re-read the script and fork anew.
+    origin_buffer = basher.get_buffer(origin_name)
+    if origin_buffer is None:
+        _logger.error(f"[_after_update_bash_option] origin buffer '{origin_name}' not found")
+        return None
+    script = origin_buffer.get_text().strip()
+
+    error = await _spawn_bash_process(basher, origin_name, script, respawn=handle is not None)
+    if error:
+        _logger.error(f"[_after_update_bash_option] respawn failed for '{origin_name}': {error}")
+    return None
 
 
 async def _before_drop_bash_option(
@@ -770,6 +885,24 @@ class Basher(StreamBufferManager, AgenticObject):
             "bash_option:after_create",
             _BASH_OPTION_BUFFER_PATTERN,
             _after_create_bash_option,
+            apply_to_existing=True,
+        )
+
+        # Guard option-buffer updates: validate JSON and block touches while the process runs.
+        self.register_buffer_pattern_hook(
+            HookPoint.BEFORE_UPDATE_BUFFER,
+            "bash_option:before_update",
+            _BASH_OPTION_BUFFER_PATTERN,
+            _before_update_bash_option,
+            apply_to_existing=True,
+        )
+
+        # Respawn a finished process when its option buffer is touched.
+        self.register_buffer_pattern_hook(
+            HookPoint.AFTER_UPDATE_BUFFER,
+            "bash_option:after_update",
+            _BASH_OPTION_BUFFER_PATTERN,
+            _after_update_bash_option,
             apply_to_existing=True,
         )
 

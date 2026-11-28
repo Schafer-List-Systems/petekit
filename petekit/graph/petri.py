@@ -244,7 +244,9 @@ async def _validate_petri_config(
     elif petri_config.get("type") == "place":
         return _validate_place_config(petri, config_buffer, petri_config)
     else:
-        _logger.error(f"[_validate_petri_config] '{node_name}' config error: The type must be either `place` or `transition`")
+        error = f"[PetriNetor] '{node_name}' config error: The type must be either `place` or `transition`"
+        _logger.error(error)
+        return error
 
 
 def _validate_place_config(
@@ -740,6 +742,14 @@ async def _after_update_petri_node(
     if petri_config.get("type") == "transition":
         # Note: we confirmed the transition was absent before entering this function.
         petri._petri_transitions[node_name] = _Transition(name=node_name)
+
+        # A transition eligible at registration fires immediately -- places configured
+        # before it never run the token-increase path, so nothing else would activate it.
+        can_fire = transition_can_fire(petri, node_name)
+        if isinstance(can_fire, str):
+            await petri.log("petrinetor", "error", f"could not determine fire eligibility for '{node_name}': {can_fire}")
+        elif can_fire is True:
+            await _activate_transition(petri, node_name)
         return
 
     # Determine the new token count.

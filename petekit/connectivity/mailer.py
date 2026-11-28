@@ -205,6 +205,8 @@ def _build_email_message(
     message["To"] = to_addr
     if cc_list:
         message["Cc"] = ", ".join(cc_list)
+    if bcc_list:
+        message["Bcc"] = ", ".join(bcc_list)
     if subject:
         message["Subject"] = subject
 
@@ -493,6 +495,9 @@ async def _after_update_header(
     # Send the message via SMTP; report the error if sending fails.
     sender = smtp_cfg.get("sender", "")
     recipients = [header.get("to", "")]
+    # Cc and Bcc recipients ride the SMTP envelope -- the headers alone never deliver mail.
+    recipients += [addr.strip() for addr in header.get("cc", "").split(",") if addr.strip()]
+    recipients += [addr.strip() for addr in header.get("bcc", "").split(",") if addr.strip()]
     send_error = _send_email(smtp_cfg, sender, recipients, message_result)
     if send_error is not None:
         _logger.error(f"[Mailer] send failed: {send_error}")
