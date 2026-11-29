@@ -116,7 +116,8 @@ Cards are placed on content buffers and subscribed to one or more dashboard serv
   on_click: list[dict]             Optional actions fired against the content buffer when the card
                                    is clicked. Each entry is an action config of the option buffer
                                    manager: {"name": "!touch"|"!read"|"!notify"|"<function>", ...}.
-                                   A !drop of the content buffer is rejected by the drop guard.
+                                   Dropping the content buffer removes the card as well -- the
+                                   card dies with its origin buffer.
 
 <card-template-buffer>             Card template buffer (HTML + JS)
   HTML fragment inserted into the card layer.
@@ -819,15 +820,6 @@ async def _after_update_card_template(
 # These hooks are registered on the content buffer when the card option buffer is created.
 
 
-def _before_drop_content_buffer(
-    dashboarder: Dashboarder,
-    buffer: Buffer,
-    args: dict[str, Any],
-) -> str | None:
-    """Called before the content buffer is dropped."""
-    return "content buffer is in use by a dashboard card"
-
-
 async def _after_update_content_buffer(
     dashboarder: Dashboarder,
     old_buffer: Buffer,
@@ -1020,16 +1012,11 @@ async def _after_create_dashboard_card(
     if content_buffer is None:
         return
 
-    # Register the content buffer hooks for live updates and drop guard.
+    # Register the content buffer hook for live updates.
     content_buffer.register_hook(
         HookPoint.AFTER_UPDATE_BUFFER,
         "_dashboard_content_refresh",
         _after_update_content_buffer,
-    )
-    content_buffer.register_hook(
-        HookPoint.BEFORE_DROP_BUFFER,
-        "_dashboard_content_guard",
-        _before_drop_content_buffer,
     )
 
     # Register the card template buffer hooks for refresh and drop guard.
@@ -1101,10 +1088,6 @@ async def _after_drop_dashboard_card(
         content_buffer.unregister_hook(
             HookPoint.AFTER_UPDATE_BUFFER,
             "_dashboard_content_refresh",
-        )
-        content_buffer.unregister_hook(
-            HookPoint.BEFORE_DROP_BUFFER,
-            "_dashboard_content_guard",
         )
 
     # Unregister the card template buffer hooks.

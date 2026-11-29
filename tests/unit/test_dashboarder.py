@@ -121,6 +121,17 @@ class TestCardRegistration:
 
         assert result["ok"]
 
+    async def test_dropping_origin_removes_card(self, dashboarder, origin):
+        """The content buffer is the root: dropping it tears the card down with it."""
+        card_config = json.dumps({"id": "card1", "template": CARD_TEMPLATE})
+        await dashboarder.create_buffer("data[dashboard-card]", text=card_config)
+
+        result = await dashboarder.drop_buffer("data")
+
+        assert result["ok"]
+        assert dashboarder.get_buffer("data") is None
+        assert dashboarder.get_buffer("data[dashboard-card]") is None
+
 
 class TestDashboardServerLifecycle:
     """The [dashboard] option buffer mounts a real page on a live web server.
