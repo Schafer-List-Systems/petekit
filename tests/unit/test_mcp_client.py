@@ -74,6 +74,29 @@ class TestConfigValidation:
         assert not result["ok"]
         assert result["error"] == "config 'headers' is only valid with 'url'"
 
+    async def test_verify_ssl_non_boolean_rejected(self, client):
+        config = {"url": "https://localhost:3000", "verify_ssl": "no", "active": False}
+        result = await _set_config(client, "srv", config)
+        assert not result["ok"]
+        assert "verify_ssl" in result["error"]
+        assert "boolean" in result["error"]
+
+    async def test_verify_ssl_with_command_rejected(self, client):
+        config = {
+            "command": "python",
+            "args": ["-m", "server"],
+            "verify_ssl": False,
+            "active": False,
+        }
+        result = await _set_config(client, "srv", config)
+        assert not result["ok"]
+        assert result["error"] == "config 'verify_ssl' is only valid with 'url'"
+
+    async def test_verify_ssl_false_accepted(self, client):
+        config = {"url": "https://localhost:3000", "verify_ssl": False, "active": False}
+        result = await _set_config(client, "srv", config)
+        assert result["ok"], result.get("error")
+
 
 class TestReconnectOnHeadersChange:
     async def test_headers_change_triggers_reconnect(self, client, monkeypatch):
@@ -144,6 +167,72 @@ class TestReconnectOnHeadersChange:
         assert calls == ["open"]
 
 
+class TestReconnectOnVerifySslChange:
+    async def test_verify_ssl_change_triggers_reconnect(self, client, monkeypatch):
+        """Rewriting only verify_ssl on an active connection closes and reopens it."""
+        calls: list[str] = []
+
+        async def fake_open(mcp_client, name, config):
+            calls.append(f"open:{config.get('verify_ssl', True)}")
+            mcp_client._connections[name] = _ConnectionContext(
+                client=mock.Mock(),
+                session=mock.Mock(),
+            )
+
+        async def fake_close(mcp_client, name):
+            calls.append("close")
+            mcp_client._connections.pop(name, None)
+
+        monkeypatch.setattr(mcp_module, "_open_mcp_client", fake_open)
+        monkeypatch.setattr(mcp_module, "_close_mcp_client", fake_close)
+
+        result = await _set_config(client, "srv", {
+            "url": "http://localhost:3000",
+            "active": True,
+        })
+        assert result["ok"], result.get("error")
+        assert calls == ["open:True"]
+
+        # Flip verify_ssl to false — must reconnect with the new value.
+        calls.clear()
+        result = await _set_config(client, "srv", {
+            "url": "http://localhost:3000",
+            "verify_ssl": False,
+            "active": True,
+        })
+        assert result["ok"], result.get("error")
+        assert calls == ["close", "open:False"]
+
+    async def test_same_verify_ssl_does_not_reconnect(self, client, monkeypatch):
+        """Rewriting a config with an unchanged verify_ssl must not reopen the connection."""
+        calls: list[str] = []
+
+        async def fake_open(mcp_client, name, config):
+            calls.append("open")
+            mcp_client._connections[name] = _ConnectionContext(
+                client=mock.Mock(),
+                session=mock.Mock(),
+            )
+
+        async def fake_close(mcp_client, name):
+            calls.append("close")
+            mcp_client._connections.pop(name, None)
+
+        monkeypatch.setattr(mcp_module, "_open_mcp_client", fake_open)
+        monkeypatch.setattr(mcp_module, "_close_mcp_client", fake_close)
+
+        config = {
+            "url": "http://localhost:3000",
+            "verify_ssl": False,
+            "active": True,
+        }
+        result = await _set_config(client, "srv", config)
+        assert result["ok"], result.get("error")
+        result = await _set_config(client, "srv", dict(config))
+        assert result["ok"], result.get("error")
+        assert calls == ["open"]
+
+
 class TestCloseMcpClient:
     async def test_close_unknown_name_does_not_raise(self, client):
         """The old code referenced an undefined ctx and raised NameError on teardown."""
@@ -189,6 +278,12 @@ class TestDocBuffer:
         assert doc is not None
         assert "headers" in doc.get_text()
         assert "Authorization" in doc.get_text()
+
+    async def test_doc_buffer_mentions_verify_ssl(self, client):
+        doc = client.get_buffer("doc:mcp_client")
+        assert doc is not None
+        assert "verify_ssl" in doc.get_text()
+        assert "self-signed" in doc.get_text()
 
 
 class TestConstruction:

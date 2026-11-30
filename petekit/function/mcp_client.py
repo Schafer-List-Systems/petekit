@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import json
 import keyword
-import logging
 import re
 
 from dataclasses import dataclass
@@ -69,6 +68,12 @@ Optional headers for URL mode:
 - `headers` --  optional; object of HTTP headers sent with every request
   to the server, e.g. for `Authorization`. Only valid with `url`.
   Changing `headers` while the connection is active reconnects it.
+
+- `verify_ssl` --  optional; set `false` to disable TLS certificate
+  verification, e.g. for self-signed servers. Only valid with `url`.
+  Verification stays enabled unless explicitly disabled. Set this only
+  on explicit user request; the connection logs a warning while disabled.
+  Changing `verify_ssl` while the connection is active reconnects it.
 
 #### Command mode — stdio (subprocess)
 
@@ -150,7 +155,18 @@ resources, and prompts are re-registered.
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-_logger = logging.getLogger("mcp_client")
+def _exception_reason(e: BaseException) -> str:
+    """Return a human-readable reason for the exception.
+
+    Unwraps one ExceptionGroup level so the log shows the cause instead of
+    anyio's generic TaskGroup message.
+    """
+    # Unwrap the first sub-exception when the error is a TaskGroup wrap.
+    if isinstance(e, BaseExceptionGroup) and e.exceptions:
+        return str(e.exceptions[0]) or type(e.exceptions[0]).__name__
+
+    # Plain exceptions carry their own message.
+    return str(e) or type(e).__name__
 
 
 def _sanitize_param_name(name: str) -> str:
@@ -299,13 +315,21 @@ async def _open_mcp_client(
         # URL mode — HTTP/SSE; construct with the URL string.
         url = config["url"]
 
-        # When headers are configured, build a custom HTTP client that stamps
-        # them onto every request and enter it so its connections are managed.
+        # When headers are configured or verification is disabled, build a
+        # custom HTTP client and enter it so its connections are managed.
         # The SDK helper applies the MCP-recommended timeouts; a bare
         # AsyncClient would default to a 5s total timeout that breaks SSE.
         headers = config.get("headers")
-        if headers:
+        verify_ssl = config.get("verify_ssl", True)
+        if headers or not verify_ssl:
             http_client = create_mcp_http_client(headers=headers)
+
+            # When verification is disabled, swap the transport for one that
+            # skips certificate validation, and log the downgrade loudly.
+            if not verify_ssl:
+                http_client._transport = http_client._transport.__class__(verify=False)
+                await mcp_client.log("mcp_client", "warning", f"connection '{name}' has SSL certificate verification disabled (verify_ssl=false)")
+
             await http_client.__aenter__()
             client = Client(streamable_http_client(url, http_client=http_client))
         else:
@@ -317,11 +341,17 @@ async def _open_mcp_client(
         params = StdioServerParameters(command=command, args=args)
         client = Client(params)
 
+    # Log the lifecycle event so the agent's log stream tells the connection story.
+    await mcp_client.log("mcp_client", "info", f"connection '{name}' opening")
+
     # Enter the client context and store the connection context on success.
     # On failure, unwind the custom HTTP client so no connection is leaked.
     try:
         await client.__aenter__()
-    except Exception:
+    except Exception as e:
+        # Log the real cause; anyio TaskGroups hide it behind a generic message.
+        await mcp_client.log("mcp_client", "error", f"connection '{name}' failed to open: {_exception_reason(e)}")
+
         if http_client is not None:
             try:
                 await http_client.__aexit__(type(client), client, None)
@@ -340,6 +370,9 @@ async def _open_mcp_client(
     tool_names = [_tool_buffer_name(name, t.name) for t in tools]
     resource_names = [_resource_buffer_name(name, r.name) for r in resources]
     prompt_names = [_prompt_buffer_name(name, p.name) for p in prompts]
+
+    # Log the opened connection with the discovered item counts.
+    await mcp_client.log("mcp_client", "info", f"connection '{name}' opened: {len(tool_names)} tools, {len(resource_names)} resources, {len(prompt_names)} prompts")
     status_content = {
         "status": "connected",
         "tools": tool_names,
@@ -355,7 +388,7 @@ async def _open_mcp_client(
         overwrite=True,
     )
     if not status_result.get("ok"):
-        _logger.error(f"[MCPClient] failed to create status buffer '{status_name}': {status_result.get('error')}")
+        await mcp_client.log("mcp_client", "error", f"failed to create status buffer '{status_name}': {status_result.get('error')}")
 
     # For each tool, create a detail buffer at mcp:<name>:tools/<tool_name>.
     # Serialize the tool object directly and write it as JSON.
@@ -368,7 +401,7 @@ async def _open_mcp_client(
         try:
             wrapper = _make_mcp_tool_callable(mcp_client, name, func_name, tool)
         except Exception as e:
-            _logger.error(f"[MCPClient] failed to build callable for tool '{func_name}': {e}")
+            await mcp_client.log("mcp_client", "error", f"failed to build callable for tool '{func_name}': {e}")
             continue
         create_result = await mcp_client.create_function(
             tool_buffer_name,
@@ -377,7 +410,7 @@ async def _open_mcp_client(
             tool.description or "",
         )
         if not create_result.get("ok"):
-            _logger.error(f"[MCPClient] failed to register function '{func_name}': {create_result.get('error')}")
+            await mcp_client.log("mcp_client", "error", f"failed to register function '{func_name}': {create_result.get('error')}")
 
         # Write the tool detail buffer at mcp:<name>:tools/<tool_name>.
         tool_result = await mcp_client.create_buffer(
@@ -386,7 +419,7 @@ async def _open_mcp_client(
             overwrite=True,
         )
         if not tool_result.get("ok"):
-            _logger.error(f"[MCPClient] failed to create tool buffer '{tool_buffer_name}': {tool_result.get('error')}")
+            await mcp_client.log("mcp_client", "error", f"failed to create tool buffer '{tool_buffer_name}': {tool_result.get('error')}")
 
     # For each resource, create a detail buffer at mcp:<name>:resources/<resource_name>.
     # Serialize the resource object directly and write it as JSON.
@@ -398,7 +431,7 @@ async def _open_mcp_client(
             overwrite=True,
         )
         if not resource_result.get("ok"):
-            _logger.error(f"[MCPClient] failed to create resource buffer '{resource_name}': {resource_result.get('error')}")
+            await mcp_client.log("mcp_client", "error", f"failed to create resource buffer '{resource_name}': {resource_result.get('error')}")
 
     # For each prompt, create a detail buffer at mcp:<name>:prompts/<prompt_name>.
     # Serialize the prompt object directly and write it as JSON.
@@ -410,7 +443,7 @@ async def _open_mcp_client(
             overwrite=True,
         )
         if not prompt_result.get("ok"):
-            _logger.error(f"[MCPClient] failed to create prompt buffer '{prompt_name}': {prompt_result.get('error')}")
+            await mcp_client.log("mcp_client", "error", f"failed to create prompt buffer '{prompt_name}': {prompt_result.get('error')}")
 
     return
 
@@ -459,14 +492,14 @@ async def _close_mcp_client(
 
         # Log an error if the function could not be unregistered.
         if not drop_func_result.get("ok"):
-            _logger.error(f"[MCPClient] failed to unregister function '{tool_buffer_name}': {drop_func_result.get('error')}")
+            await mcp_client.log("mcp_client", "error", f"failed to unregister function '{tool_buffer_name}': {drop_func_result.get('error')}")
 
         # Drop the tool detail buffer from the buffer manager.
         drop_result = await mcp_client.drop_buffer(tool_buffer_name)
 
         # Log an error if the buffer could not be dropped.
         if not drop_result.get("ok"):
-            _logger.error(f"[MCPClient] failed to drop tool buffer '{tool_buffer_name}': {drop_result.get('error')}")
+            await mcp_client.log("mcp_client", "error", f"failed to drop tool buffer '{tool_buffer_name}': {drop_result.get('error')}")
 
     # Drop each resource buffer at mcp:<name>:resources/<resource_name>.
     # Status already contains full buffer names, so use them directly.
@@ -476,7 +509,7 @@ async def _close_mcp_client(
 
         # Log an error if the buffer could not be dropped.
         if not drop_result.get("ok"):
-            _logger.error(f"[MCPClient] failed to drop resource buffer '{resource_buffer_name}': {drop_result.get('error')}")
+            await mcp_client.log("mcp_client", "error", f"failed to drop resource buffer '{resource_buffer_name}': {drop_result.get('error')}")
 
     # Drop each prompt buffer at mcp:<name>:prompts/<prompt_name>.
     # Status already contains full buffer names, so use them directly.
@@ -486,7 +519,7 @@ async def _close_mcp_client(
 
         # Log an error if the buffer could not be dropped.
         if not drop_result.get("ok"):
-            _logger.error(f"[MCPClient] failed to drop prompt buffer '{prompt_buffer_name}': {drop_result.get('error')}")
+            await mcp_client.log("mcp_client", "error", f"failed to drop prompt buffer '{prompt_buffer_name}': {drop_result.get('error')}")
 
     # Update the status buffer to mark the connection as closed; keep it for reference.
     status["status"] = "disconnected"
@@ -496,7 +529,10 @@ async def _close_mcp_client(
         overwrite=True,
     )
     if not status_update_result.get("ok"):
-        _logger.error(f"[MCPClient] failed to update status buffer to closed '{status_name}': {status_update_result.get('error')}")
+        await mcp_client.log("mcp_client", "error", f"failed to update status buffer to closed '{status_name}': {status_update_result.get('error')}")
+
+    # Log the lifecycle event so the agent's log stream tells the connection story.
+    await mcp_client.log("mcp_client", "info", f"connection '{name}' closed")
 
     # Exit the client context; ignore any exception during teardown.
     if ctx is not None:
@@ -531,7 +567,7 @@ def _make_mcp_tool_callable(
         try:
             result = await ctx.client.call_tool(tool_name, tool_kwargs)
         except Exception as e:
-            _logger.error(f"[MCP] call_tool '{tool_name}' failed in session '{name}': {e}")
+            await mcp_client.log("mcp_client", "error", f"call_tool '{tool_name}' failed in session '{name}': {e}")
             await _on_session_terminated(mcp_client, name)
             raise RuntimeError(
                 f"MCP session '{name}' terminated. "
@@ -690,6 +726,18 @@ async def _before_update_config(
         if not all(isinstance(a, str) for a in args):
             return "config 'args' must be a list of strings"
 
+    # Validate verify_ssl: must be a boolean when present, and only meaningful in url mode.
+    if "verify_ssl" in config:
+        verify_ssl = config.get("verify_ssl")
+
+        # Reject when verify_ssl is not a boolean.
+        if not isinstance(verify_ssl, bool):
+            return "config 'verify_ssl' must be a boolean"
+
+        # TLS verification only applies to HTTP transports; reject it in command mode.
+        if not has_url:
+            return "config 'verify_ssl' is only valid with 'url'"
+
     # Require the active field as a boolean.
     if "active" not in config or not isinstance(config.get("active"), bool):
         return "config must contain a boolean 'active' field"
@@ -729,7 +777,7 @@ async def _after_update_config(
     config_name = new_buffer.name
     connection_name = config_name.removeprefix(_MCP_CLIENT_SCOPE).removesuffix(":config")
 
-    # Read the active flag, URL, command, and headers from both configs.
+    # Read the active flag, URL, command, headers, and SSL verification from both configs.
     old_active = old_config.get("active", False)
     new_active = new_config.get("active", False)
     old_url = old_config.get("url")
@@ -738,10 +786,12 @@ async def _after_update_config(
     new_command = new_config.get("command")
     old_headers = old_config.get("headers")
     new_headers = new_config.get("headers")
+    old_verify = old_config.get("verify_ssl", True)
+    new_verify = new_config.get("verify_ssl", True)
 
     # Detect a transport change: URL vs command, their values, or the
-    # configured headers changed.
-    transport_changed = (old_url != new_url) or (old_command != new_command) or (old_headers != new_headers)
+    # configured headers or SSL verification changed.
+    transport_changed = (old_url != new_url) or (old_command != new_command) or (old_headers != new_headers) or (old_verify != new_verify)
 
     # If the connection is not active and the new state is also not active, do nothing.
     if not new_active and not old_active:
@@ -799,7 +849,7 @@ async def _after_drop_config(
     if status_exists is not None:
         drop_result = await mcp_client.drop_buffer(status_name)
         if not drop_result.get("ok"):
-            _logger.error(f"[MCPClient] failed to drop status buffer '{status_name}': {drop_result.get('error')}")
+            await mcp_client.log("mcp_client", "error", f"failed to drop status buffer '{status_name}': {drop_result.get('error')}")
 
     return None
 
@@ -820,7 +870,7 @@ async def _before_drop_status(
     if not buffer_name.endswith(":status"):
         # This should never happen — the hook pattern already enforces the suffix.
         # Log the anomaly and return an internal error so it is never silently swallowed.
-        _logger.error(f"[MCPClient] _before_drop_status received non-status buffer '{buffer_name}' — hook pattern may be wrong")
+        await mcp_client.log("mcp_client", "error", f"_before_drop_status received non-status buffer '{buffer_name}' — hook pattern may be wrong")
         return "internal error: _before_drop_status received a non-status buffer"
     name = buffer_name.removeprefix(_MCP_CLIENT_SCOPE).removesuffix(":status")
 
