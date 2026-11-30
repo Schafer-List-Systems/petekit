@@ -4,6 +4,7 @@ import faiss
 import json
 import logging
 import re
+import time
 import numpy as np
 import requests
 from dataclasses import dataclass
@@ -169,21 +170,20 @@ The status buffer holds runtime information about the index:
 
 ```json
 {{
-  "buffers": 0,
-  "chunks": 0,
-  "characters": 0,
-  "tokens": 0,
+  "buffers": 2,
+  "chunks": 2,
   "view_queries": 0,
   "last_update": 1234567890.0
 }}
 ```
 
 - `buffers`      --  number of source buffers currently indexed
-- `chunks`       --  total number of chunks across all buffers
-- `characters`  --  total character count of all indexed content
-- `tokens`      --  approximate token count of indexed content
-- `view_queries` --  number of `view` query buffers registered on this index
-- `last_update` --  Unix timestamp of the last index update
+- `chunks`       --  number of chunks; one buffer is one chunk
+- `view_queries` --  number of eager view query buffers registered on this index
+- `last_update`  --  Unix timestamp of the last index update
+
+The status buffer is rewritten automatically whenever the index changes --
+create the config buffer and watch the counters to verify the index works.
 
 ### Queries
 
@@ -309,6 +309,7 @@ class RAGIndex:
     ids_to_vectors: dict[int, list[float]]
     labels_to_ids: dict[str, int]
     eager_views: set[str]
+    last_update: float = 0.0
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -892,6 +893,9 @@ def _upsert_vector(
     # Populate the integer-ID to embedding-vector side-index with the raw vector.
     rag_index.ids_to_vectors[faiss_id] = vector
 
+    # Stamp the index update time -- the status buffer reports it.
+    rag_index.last_update = time.time()
+
     return {"ok": True, "faiss_id": faiss_id, "vector": vector}
 
 
@@ -922,6 +926,9 @@ def _remove_vector(
 
     # Drop the label entry from the label-to-integer side-index.
     rag_index.labels_to_ids.pop(label, None)
+
+    # Stamp the index update time -- the status buffer reports it.
+    rag_index.last_update = time.time()
 
     return {"ok": True, "faiss_id": faiss_id, "vector": removed_vector}
 
@@ -1018,6 +1025,34 @@ def _flush_index(rager: RAGer, rag_index: RAGIndex) -> dict[str, Any]:
         return {"ok": False, "error": str(e)}
 
     return {"ok": True}
+
+
+async def _write_index_status(rager: RAGer, rag_index: RAGIndex) -> None:
+    """Recompute the index statistics and overwrite the index status buffer.
+
+    The status shows the agent whether a freshly created index works: the
+    counters rise as source buffers are indexed and fall as they are removed.
+    """
+    # Compute the statistics from the live side-indexes.
+    status = {
+        "buffers": len(rag_index.labels_to_ids),
+        "chunks": len(rag_index.ids_to_vectors),
+        "view_queries": len(rag_index.eager_views),
+        "last_update": rag_index.last_update,
+    }
+
+    # Overwrite the status buffer -- it holds the current snapshot, not a history.
+    status_buffer = f"rag:{rag_index.name}:status"
+    create_result = await rager.create_buffer(
+        status_buffer,
+        text=json.dumps(status, indent=2),
+        overwrite=True,
+    )
+    if not create_result.get("ok", False):
+        _logger.error(
+            f"[RAGer] failed to write status buffer '{status_buffer}': "
+            f"{create_result.get('error', 'unknown')}"
+        )
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -1172,6 +1207,13 @@ def _upsert_buffer(
     Returns {{"ok": True, "vector": [...]}} on success.
     Returns an error string on failure.
     """
+    # Guard: an index never indexes its own config, query, result, or status
+    # buffers -- writing the status would otherwise upsert the status into the
+    # index and loop.
+    own_prefix = f"rag:{rag_index.name}:"
+    if buffer_name.startswith(own_prefix):
+        return {"ok": True, "skipped": True}
+
     # Locate the buffer by name; abort if it does not exist.
     buffer = rager.get_buffer(buffer_name)
     if buffer is None:
@@ -1207,6 +1249,11 @@ def _remove_buffer(
     Returns {{"ok": True, "faiss_id": ..., "vector": [...]}} on success.
     Returns an error string on failure.
     """
+    # Guard: an index never indexes its own buffers -- nothing to remove.
+    own_prefix = f"rag:{rag_index.name}:"
+    if buffer_name.startswith(own_prefix):
+        return {"ok": True, "skipped": True}
+
     # The buffer name is the label; delegate directly to the vector removal helper.
     return _remove_vector(rager, rag_index, buffer_name)
 
@@ -1276,6 +1323,10 @@ async def _sync_index(
         upsert_err = _upsert_buffer(rager, rag_index, label)
         if isinstance(upsert_err, str):
             _logger.warning(f"[RAGer] failed to add '{label}' to index: {upsert_err}")
+
+    # Refresh the status buffer once for the whole rescan -- a write per label
+    # would be pure churn during the bulk add/remove.
+    await _write_index_status(rager, rag_index)
 
     _logger.debug(f"[RAGer] rescan complete for index '{index_name}'")
 
@@ -1565,6 +1616,15 @@ async def _after_drop_config(
 
     # Destroy the index files and side-indexes, then remove from live memory.
     _destroy_index(rager, rag_index)
+
+    # Drop the status buffer -- the index it reported on is gone.
+    status_result = await rager.drop_buffer(f"rag:{index_name}:status")
+    if not status_result.get("ok"):
+        _logger.warning(
+            f"[RAGer] failed to drop status buffer 'rag:{index_name}:status': "
+            f"{status_result.get('error', 'unknown')}"
+        )
+
     del rager._rag_indexes[index_name]
     _logger.debug(f"[RAGer] removed index '{index_name}' from live memory")
 
@@ -1662,7 +1722,11 @@ async def _after_update_query(
     mode = query_dict["query_args"]["mode"]
     if timing != "eager":
         # Ensure, the query buffer is not in the eager view list.
-        rag_index.eager_views.discard(query_buffer_name)
+        if query_buffer_name in rag_index.eager_views:
+            rag_index.eager_views.discard(query_buffer_name)
+
+            # The view query count changed -- refresh the status buffer.
+            await _write_index_status(rager, rag_index)
 
         # Refresh the result buffer.
         create_result = await rager.create_buffer(result_buffer_name, "", overwrite=True)
@@ -1675,9 +1739,11 @@ async def _after_update_query(
         return
 
     # If the eager query is a view, add it to the eager view set.
-    # set.add is idempotent -- no need to guard for duplicates.
-    if mode == "view":
+    if mode == "view" and query_buffer_name not in rag_index.eager_views:
         rag_index.eager_views.add(query_buffer_name)
+
+        # The view query count changed -- refresh the status buffer.
+        await _write_index_status(rager, rag_index)
 
     # An update of an eager query forces to create fresh results.
     query_result = _get_results_for_query(rager, rag_index, query_buffer_name)
@@ -1719,7 +1785,12 @@ async def _after_drop_query(
     # Remove the query buffer from the eager view list of its index.
     index_name = _index_name_from_query(query_buffer_name)
     if index_name is not None and index_name in rager._rag_indexes:
-        rager._rag_indexes[index_name].eager_views.discard(query_buffer_name)
+        rag_index = rager._rag_indexes[index_name]
+        if query_buffer_name in rag_index.eager_views:
+            rag_index.eager_views.discard(query_buffer_name)
+
+            # The view query count changed -- refresh the status buffer.
+            await _write_index_status(rager, rag_index)
 
     # Drop the result buffer if it exists.
     drop_result = await rager.drop_buffer(result_buffer_name)
@@ -1748,6 +1819,13 @@ def _make_after_update_buffer(
 
         Upserts the new buffer content into the RAGIndex captured by the factory.
         """
+        # Guard: an index never indexes its own config, query, result, or status
+        # buffers -- the status write would otherwise upsert the status into the
+        # index and loop.
+        own_prefix = f"rag:{rag_index.name}:"
+        if new_buffer.name.startswith(own_prefix):
+            return
+
         # The new buffer is already in the buffer manager; upsert it into the index.
         upsert_result = _upsert_buffer(rager, rag_index, new_buffer.name)
         if isinstance(upsert_result, str):
@@ -1756,6 +1834,9 @@ def _make_after_update_buffer(
                 f"into index '{rag_index.name}': {upsert_result}"
             )
             return
+
+        # Refresh the status buffer -- the counters changed with the upsert.
+        await _write_index_status(rager, rag_index)
 
         # Loop over all eager view queries
         for query_buffer_name in rag_index.eager_views:
@@ -1838,6 +1919,11 @@ def _make_after_drop_buffer(
 
         Removes the dropped buffer from the RAGIndex captured by the factory.
         """
+        # Guard: an index never indexes its own buffers -- nothing to remove.
+        own_prefix = f"rag:{rag_index.name}:"
+        if buffer.name.startswith(own_prefix):
+            return
+
         # Remove the buffer from the index using the buffer name as the label.
         remove_result = _remove_buffer(rager, rag_index, buffer.name)
         if isinstance(remove_result, str):
@@ -1846,6 +1932,9 @@ def _make_after_drop_buffer(
                 f"from index '{rag_index.name}': {remove_result}"
             )
             return
+
+        # Refresh the status buffer -- the counters changed with the removal.
+        await _write_index_status(rager, rag_index)
 
         # Loop over all eager view queries
         for query_buffer_name in rag_index.eager_views:

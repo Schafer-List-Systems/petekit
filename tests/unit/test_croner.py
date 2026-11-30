@@ -1,4 +1,4 @@
-"""Unit tests for the Croner's job ownership capture."""
+"""Unit tests for the Croner's job config guards and the notify thread injection."""
 
 from __future__ import annotations
 
@@ -19,42 +19,61 @@ def croner():
     shutil.rmtree(manager.instance_dir, ignore_errors=True)
 
 
-async def create_alarm(croner: Croner, time: str = "08:00:00") -> dict:
-    """Create the origin buffer and an [alarm] job option on it."""
-    await croner.create_buffer("origin", text="data")
-    return await croner.create_buffer(
-        "origin[alarm]", text=json.dumps({"time": time, "action": "!touch"})
-    )
+class TestNotifyThreadInjection:
+    """The generic action machinery injects the current thread ID into a
+    !notify job's action_config -- inject-when-absent, preserved on updates
+    by other sessions."""
 
-
-class TestJobOwnership:
-    async def test_creation_captures_the_owner(self, croner, monkeypatch):
-        # The writer's session is captured at creation -- agents cannot
-        # determine their own thread id.
+    async def test_creation_injects_the_current_thread(self, croner, monkeypatch):
         monkeypatch.setattr(croner, "get_current_thread_id", lambda: "owner-1")
-        result = await create_alarm(croner)
+        await croner.create_buffer("origin", text="data")
+
+        config = json.dumps({"name": "!notify", "date": "2027-06-01", "time": "18:00:00"})
+        result = await croner.create_buffer("origin[event]", text=config)
         assert result["ok"]
-        config = json.loads(croner.get_buffer("origin[alarm]").get_text())
-        assert config["thread"] == "owner-1"
 
-    async def test_update_preserves_the_owner(self, croner, monkeypatch):
+        stored = json.loads(croner.get_buffer("origin[event]").get_text())
+        assert stored["action_config"]["persistent_thread_id"] == "owner-1"
+
+    async def test_update_preserves_the_injected_thread(self, croner, monkeypatch):
         monkeypatch.setattr(croner, "get_current_thread_id", lambda: "owner-1")
-        await create_alarm(croner)
-
-        # A different session updates the job config without the thread key --
-        # the original owner is preserved.
-        monkeypatch.setattr(croner, "get_current_thread_id", lambda: "owner-2")
-        await croner.write_buffer(
-            "origin[alarm]", text=json.dumps({"time": "09:00:00", "action": "!touch"})
+        await croner.create_buffer("origin", text="data")
+        await croner.create_buffer(
+            "origin[event]", text=json.dumps({"name": "!notify", "date": "2027-06-01", "time": "18:00:00"})
         )
 
-        config = json.loads(croner.get_buffer("origin[alarm]").get_text())
-        assert config["thread"] == "owner-1"
+        # A different session updates the job config -- the injected thread
+        # is preserved.
+        monkeypatch.setattr(croner, "get_current_thread_id", lambda: "owner-2")
+        await croner.write_buffer(
+            "origin[event]",
+            text=json.dumps({"name": "!notify", "date": "2027-07-01", "time": "18:00:00"}),
+        )
 
-    async def test_no_session_leaves_the_owner_absent(self, croner):
-        # Outside a running session there is no owner -- the capture stays
-        # absent instead of failing the creation.
-        result = await create_alarm(croner)
-        assert result["ok"]
-        config = json.loads(croner.get_buffer("origin[alarm]").get_text())
-        assert "thread" not in config
+        stored = json.loads(croner.get_buffer("origin[event]").get_text())
+        assert stored["action_config"]["persistent_thread_id"] == "owner-1"
+
+
+class TestJobGuards:
+    async def test_event_without_name_rejected(self, croner):
+        await croner.create_buffer("origin", text="data")
+
+        result = await croner.create_buffer("origin[event]", text=json.dumps({"date": "2027-06-01", "time": "18:00:00"}))
+
+        assert not result["ok"]
+        assert "name is required" in result["error"]
+
+    async def test_event_still_rejects_truly_unknown_fields(self, croner, monkeypatch):
+        monkeypatch.setattr(croner, "get_current_thread_id", lambda: "owner-1")
+        await croner.create_buffer("origin", text="data")
+
+        config = json.dumps({
+            "name": "!notify",
+            "date": "2027-06-01",
+            "time": "18:00:00",
+            "bogus": 1,
+        })
+        result = await croner.create_buffer("origin[event]", text=config)
+
+        assert not result["ok"]
+        assert "bogus" in result["error"]

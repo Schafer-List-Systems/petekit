@@ -22,6 +22,13 @@ def _valid_config() -> str:
     })
 
 
+def _config(pattern: str) -> str:
+    return json.dumps({
+        "embedding": {"via": "api", "model": "test-model"},
+        "buffer_pattern": pattern,
+    })
+
+
 def _config_buffer(index: str) -> str:
     return f"rag:{index}:config"
 
@@ -107,3 +114,44 @@ class TestIndexLifecycle:
 
         assert result["ok"]
         assert "ix" not in rager._rag_indexes
+
+
+class TestIndexStatus:
+    async def test_creation_writes_empty_status(self, rager, fake_embed):
+        await rager.create_buffer(_config_buffer("ix"), text=_config("docs:.*"))
+
+        status = rager.get_buffer("rag:ix:status")
+        assert status is not None
+        obj = json.loads(status.get_text())
+        assert obj["buffers"] == 0
+        assert obj["chunks"] == 0
+        assert obj["view_queries"] == 0
+
+    async def test_status_tracks_indexed_buffers(self, rager, fake_embed):
+        await rager.create_buffer(_config_buffer("ix"), text=_config("docs:.*"))
+
+        await rager.create_buffer("docs:x", text="content x")
+        await rager.create_buffer("docs:y", text="content y")
+
+        obj = json.loads(rager.get_buffer("rag:ix:status").get_text())
+        assert obj["buffers"] == 2
+        assert obj["chunks"] == 2
+
+        await rager.drop_buffer("docs:x")
+        obj = json.loads(rager.get_buffer("rag:ix:status").get_text())
+        assert obj["buffers"] == 1
+
+    async def test_index_never_indexes_own_buffers(self, rager, fake_embed):
+        """The wildcard pattern would match the index's own buffers -- the guard
+        must keep them out, or the status write feeds back into the index."""
+        await rager.create_buffer(_config_buffer("ix"), text=_config(".*"))
+
+        labels = set(rager._rag_indexes["ix"].labels_to_ids.keys())
+        assert all(not label.startswith("rag:ix:") for label in labels)
+
+    async def test_status_dropped_with_index(self, rager, fake_embed):
+        await rager.create_buffer(_config_buffer("ix"), text=_config("docs:.*"))
+
+        await rager.drop_buffer(_config_buffer("ix"))
+
+        assert rager.get_buffer("rag:ix:status") is None

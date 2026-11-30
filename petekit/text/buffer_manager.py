@@ -598,8 +598,16 @@ async def _handle_watchdog_created(bm: BufferManager, event: FileSystemEvent) ->
 
     # Read the file content and timestamps from disk -- the file content becomes
     # the buffer text, the stat timestamps become the buffer created_at/modified_at.
-    file_text = buffer_path.read_text()
-    metadata = _buffer_timestamps_from_disk(buffer_path)
+    # A file that vanished between the event and this read was an in-flight
+    # artifact of an atomic write -- there is nothing left to buffer.
+    try:
+        file_text = buffer_path.read_text()
+        metadata = _buffer_timestamps_from_disk(buffer_path)
+    except FileNotFoundError:
+        _logger.warning(
+            f"[_handle_watchdog_created] file vanished before it could be buffered: {buffer_path}"
+        )
+        return
 
     # Create the buffer in memory, passing the disk timestamps through.
     result = await _create_buffer_implementation(
@@ -645,6 +653,26 @@ async def _handle_watchdog_modified(bm: BufferManager, event: FileSystemEvent) -
     # Get the current buffer text from memory -- this is the original state that
     # the patch will be applied to.
     current_buffer = bm.get_buffer(buffer_name)
+
+    # The manifest knows this buffer but memory lost it -- a failed or skipped
+    # restore left the manifest entry behind. Re-create the buffer from the disk
+    # file, carrying the manifest's own timestamps so the re-persisted manifest
+    # entry stays identical and the restore ordering survives.
+    if current_buffer is None:
+        metadata = {
+            "created_at": manifest.get("created_at"),
+            "modified_at": manifest.get("modified_at") or manifest.get("created_at"),
+        }
+        result = await _create_buffer_implementation(
+            bm, buffer_name, disk_text, False, metadata
+        )
+        if isinstance(result, dict) and not result.get("ok", False):
+            _logger.error(
+                f"[_handle_watchdog_modified] failed to re-create buffer '{buffer_name}': "
+                f"{result.get('error', 'unknown')}"
+            )
+        return
+
     current_text = current_buffer.get_text() if current_buffer else ""
 
     # Skip when the buffer in memory already matches the file on disk -- the disk
