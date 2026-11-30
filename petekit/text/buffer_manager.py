@@ -503,10 +503,12 @@ async def _restore_create_buffers(self: BufferManager) -> None:
 def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
     """Write buffer content and metadata to disk for persistence.
 
-    Updates the buffer manifest in memory, writes the global manifest to disk,
-    then writes the buffer content file. The manifest is persisted first so that
-    a watchdog seeing only the content file is a no-op — the manifest is not yet
-    present for that buffer.
+    Updates the buffer manifest in memory. The global manifest on disk is
+    rewritten only when this buffer is new -- an update changes nothing the
+    manifest holds that is worth an O(n) rewrite, and dropping the buffer
+    realizes itself on the next reload because the restore skips entries
+    without a content file. The content file is always written -- it is the
+    durable per-buffer data.
     """
     # Ensure the persistence directory for this buffer manager exists.
     dir = _get_persistence_dir(bm)
@@ -516,6 +518,7 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
     buffer_path = dir / buffer.name
 
     # Register the buffer metadata in the in-memory buffer manifest.
+    is_new = buffer.name not in bm._buffer_manifest
     bm._buffer_manifest[buffer.name] = {
         "kind": "buffer",
         "name": buffer.name,
@@ -524,11 +527,11 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
         "modified_at": buffer.modified_at,
     }
 
-    # Update the global manifest on disk -- deferred while a bulk restore is in
-    # flight: the in-memory manifest is current, and _restore_create_buffers
-    # flushes it once after the last buffer. Content files are always written --
-    # they are the durable per-buffer data.
-    if not bm._defer_manifest_write:
+    # Update the global manifest on disk -- only for new buffers, and deferred
+    # while a bulk restore is in flight: the in-memory manifest is current, and
+    # _restore_create_buffers flushes it once after the last buffer. Content
+    # files are always written -- they are the durable per-buffer data.
+    if is_new and not bm._defer_manifest_write:
         _write_manifest(bm)
 
     # Write content second
