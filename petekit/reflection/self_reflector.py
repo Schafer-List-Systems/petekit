@@ -53,7 +53,7 @@ class SelfReflector(BufferManager, AgenticObject):
             self._create_buffer(_REFLECT_DYNAMIC_BUFFER, text="[]")
             # TODO: Hook registration: attach_class after_tool_execution for define_function / remove_function to rebuild sandbox_api buffer
 
-    def _self_reflection_on_tool_executed(self, runner: Runner, tc: ContentPart, status: ExecStatus, ok: bool) -> None:
+    async def _self_reflection_on_tool_executed(self, runner: Runner, tc: ContentPart, status: ExecStatus, ok: bool) -> None:
         # Guard: only react to define_function / remove_function — no-op for all other tools
         if tc.name not in ("define_function", "remove_function"):
             return
@@ -75,4 +75,4 @@ class SelfReflector(BufferManager, AgenticObject):
 
         # Refresh dynamic buffer to reflect current runtime catalog
         dynamic_text = format_dict_list_for_buffer(self._self_reflection_catalog.runtime)
-        self.create_buffer(_REFLECT_DYNAMIC_BUFFER, text=dynamic_text, overwrite=True)
+        await self.create_buffer(_REFLECT_DYNAMIC_BUFFER, text=dynamic_text, overwrite=True)

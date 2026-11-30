@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import uuid
+
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-
+from petekit.function.function_caller import FunctionCaller
+from petekit.text.buffer_manager import Buffer, BufferEntry, HookPoint
 from petekit.text.option_buffer_manager import (
-    _origin_name_from_option_buffer_name,
+    OptionBufferManager,
+    _do_notify,
+    _fire_action,
     _option_type_from_option_buffer_name,
+    _origin_name_from_option_buffer_name,
+    _read_option_buffer_config,
     _reject_creation_if_origin_missing,
     _register_origin_cascade_drop,
+    validate_and_prepare_action_config,
 )
 
 
@@ -155,7 +161,7 @@ class TestRegisterOriginCascadeDrop:
         assert len(errors) == 1
         assert "origin 'STREAM' not found" in errors[0]
 
-    def test_registers_cascade_drop_hook_on_origin(self):
+    async def test_registers_cascade_drop_hook_on_origin(self):
         buffer_manager = MagicMock()
         origin_mock = MagicMock()
         buffer_manager.get_buffer.return_value = origin_mock
@@ -172,19 +178,20 @@ class TestRegisterOriginCascadeDrop:
         hook_fn = call_args[0][2]
 
         # Check the hook point is AFTER_DROP_BUFFER.
-        from petekit.text.buffer_manager import HookPoint
         assert hook_point == HookPoint.AFTER_DROP_BUFFER
 
         # Check the hook name embeds the option buffer name.
         assert "STREAM[notifications]" in hook_name
 
-        # Invoke the registered hook — it should drop the option buffer.
+        # Invoke the registered hook -- it is async and must be awaited, and the
+        # cascade drop itself is an awaitable call on the manager.
         buffer_manager.reset_mock()
         buffer_manager.get_buffer.side_effect = lambda name: (
             MagicMock() if name == "STREAM[notifications]" else None
         )
-        hook_fn(buffer_manager, origin_mock, {})
-        buffer_manager.drop_buffer.assert_called_once_with("STREAM[notifications]")
+        buffer_manager.drop_buffer = AsyncMock()
+        await hook_fn(buffer_manager, origin_mock, {})
+        buffer_manager.drop_buffer.assert_awaited_once_with("STREAM[notifications]")
 
     def test_does_not_drop_when_option_buffer_already_gone(self):
         buffer_manager = MagicMock()
@@ -209,7 +216,7 @@ class TestRegisterOriginCascadeDrop:
         # drop_buffer should not have been called since the option is already gone.
         buffer_manager.drop_buffer.assert_not_called()
 
-    def test_cascade_is_one_hop_not_recursive(self):
+    async def test_cascade_is_one_hop_not_recursive(self):
         # Verify that chain options (STREAM[notifications][more]) only cascade one level.
         # When STREAM[notifications] is dropped, STREAM[notifications][more] IS dropped.
         # But when STREAM is dropped, STREAM[notifications][more] is NOT dropped
@@ -225,10 +232,7 @@ class TestRegisterOriginCascadeDrop:
             else notifications_mock if name == "STREAM[notifications]"
             else None
         )
-
-        # Simulate drop of STREAM[notifications], which should trigger cascade drop.
-        buffer_manager.drop_buffer.reset_mock()
-        notifications_mock.register_hook.reset_mock()
+        buffer_manager.drop_buffer = AsyncMock()
 
         # First register the cascade hook on STREAM (simulated via after_create).
         buffer_for_cascade = MagicMock()
@@ -237,15 +241,310 @@ class TestRegisterOriginCascadeDrop:
 
         # Now trigger the origin drop — STREAM is being dropped.
         drop_hook_fn = stream_mock.register_hook.call_args[0][2]
-        buffer_for_cascade.name = "STREAM"  # Simulate the origin is being dropped
-        drop_hook_fn(buffer_manager, stream_mock, {})
+        await drop_hook_fn(buffer_manager, stream_mock, {})
 
-        # STREAM[notifications] should be dropped.
-        buffer_manager.drop_buffer.assert_called()
-        # But STREAM[notifications][more] is NOT in the call list
-        # (the hook only drops the direct option, not nested ones).
-        call_args_list = buffer_manager.drop_buffer.call_args_list
-        dropped_names = [c[0][0] for c in call_args_list]
-        assert "STREAM[notifications]" in dropped_names
-        assert "STREAM[notifications][more]" not in dropped_names
+        # STREAM[notifications] should be dropped -- and it is the only target:
+        # the hook drops the direct option, not nested ones.
+        dropped_names = [c.args[0] for c in buffer_manager.drop_buffer.await_args_list]
+        assert dropped_names == ["STREAM[notifications]"]
+
+
+# -------------------------------------------------------------------------------------------------- #
+# Integration: the option-buffer invariant on a real manager
+# -------------------------------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def obm():
+    """A real OptionBufferManager with its own instance dir, cleaned up afterwards."""
+    manager = OptionBufferManager(name=f"test-obm-{uuid.uuid4().hex[:8]}")
+    yield manager
+    manager._watchdog.stop()
+    shutil.rmtree(manager.instance_dir, ignore_errors=True)
+
+
+class TestOptionBufferInvariants:
+    async def test_creation_requires_origin(self, obm):
+        result = await obm.create_buffer("ghost[notes]", text="{}")
+        assert not result["ok"]
+        assert "does not exist" in result["error"]
+        assert obm.get_buffer("ghost[notes]") is None
+
+    async def test_creation_allowed_with_origin(self, obm):
+        await obm.create_buffer("origin", text="data")
+        result = await obm.create_buffer("origin[notes]", text="{}")
+        assert result["ok"]
+        assert obm.get_buffer("origin[notes]") is not None
+
+    async def test_doc_buffer_seeded(self, obm):
+        assert obm.get_buffer("doc:option_buffers") is not None
+
+    async def test_cascade_drop_on_origin_drop(self, obm):
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[notes]", text="{}")
+        await obm.drop_buffer("origin")
+        assert obm.get_buffer("origin") is None
+        assert obm.get_buffer("origin[notes]") is None
+
+    async def test_option_can_be_dropped_directly_and_origin_stays(self, obm):
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[notes]", text="{}")
+        result = await obm.drop_buffer("origin[notes]")
+        assert result["ok"]
+        assert obm.get_buffer("origin") is not None
+
+    async def test_option_can_be_recreated_after_cascade(self, obm):
+        # Dropping the origin cascade-drops the option; the stale cascade hook on
+        # the (destroyed) origin must not break re-creation of either buffer.
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[notes]", text="{}")
+        await obm.drop_buffer("origin")
+        await obm.create_buffer("origin", text="data2")
+        result = await obm.create_buffer("origin[notes]", text="{}")
+        assert result["ok"]
+        await obm.drop_buffer("origin")
+        assert obm.get_buffer("origin[notes]") is None
+
+    async def test_chain_options_cascade_hop_by_hop(self, obm):
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[notes]", text="{}")
+        await obm.create_buffer("origin[notes][more]", text="{}")
+        await obm.drop_buffer("origin")
+        # Dropping the origin cascades to origin[notes], whose own drop cascades
+        # to origin[notes][more] -- one hop per hook, chained.
+        assert obm.get_buffer("origin[notes]") is None
+        assert obm.get_buffer("origin[notes][more]") is None
+
+
+class TestReadOptionBufferConfig:
+    async def test_absent_option_returns_none(self, obm):
+        assert _read_option_buffer_config(obm, "missing[notes]") is None
+
+    async def test_empty_option_returns_none(self, obm):
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[notes]", text="")
+        assert _read_option_buffer_config(obm, "origin[notes]") is None
+
+    async def test_invalid_json_returns_none(self, obm):
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[notes]", text="not json")
+        assert _read_option_buffer_config(obm, "origin[notes]") is None
+
+    async def test_valid_json_returns_config(self, obm):
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[notes]", text='{"key": "value"}')
+        assert _read_option_buffer_config(obm, "origin[notes]") == {"key": "value"}
+
+
+class TestValidateAndPrepareActionConfig:
+    async def test_missing_name_rejected(self, obm):
+        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, {})
+        assert "missing a 'name' field" in error
+
+    async def test_notify_injects_thread_id_and_patches_buffer(self, obm, monkeypatch):
+        monkeypatch.setattr(obm, "get_current_thread_id", lambda: "thread-1")
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[notes]", text='{"on_click": {"name": "!notify"}}')
+        option_buffer = obm.get_buffer("origin[notes]")
+        buffer_config = json.loads(option_buffer.get_text())
+        config = buffer_config["on_click"]
+
+        error = validate_and_prepare_action_config(obm, option_buffer, buffer_config, config)
+
+        assert error is None
+        assert config["action_config"]["persistent_thread_id"] == "thread-1"
+        # The enriched config was persisted back into the option buffer.
+        patched = json.loads(option_buffer.get_text())
+        assert patched["on_click"]["action_config"]["persistent_thread_id"] == "thread-1"
+
+    async def test_notify_with_existing_thread_id_is_left_alone(self, obm):
+        buffer_config = {"on_click": {"name": "!notify", "action_config": {"persistent_thread_id": "keep"}}}
+        option_buffer = Buffer(
+            name="origin[notes]",
+            lines=[BufferEntry(data=json.dumps(buffer_config), modified_at=1.0, object_at=1.0)],
+            created_at=1.0,
+            modified_at=1.0,
+        )
+        error = validate_and_prepare_action_config(obm, option_buffer, buffer_config, buffer_config["on_click"])
+        assert error is None
+        assert buffer_config["on_click"]["action_config"]["persistent_thread_id"] == "keep"
+
+    async def test_notify_with_non_dict_action_config_rejected(self, obm):
+        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, {"name": "!notify", "action_config": "nope"})
+        assert "must be a dictionary" in error
+
+    async def test_notify_without_thread_id_rejected(self, obm, monkeypatch):
+        monkeypatch.setattr(obm, "get_current_thread_id", lambda: None)
+        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, {"name": "!notify"})
+        assert "cannot determine current thread ID" in error
+
+    def test_non_notify_action_with_dict_action_config_allowed(self, obm):
+        config = {"name": "my_action", "action_config": {"x": 1}}
+        assert validate_and_prepare_action_config(obm, Buffer(name="b"), {}, config) is None
+
+    def test_non_notify_action_with_non_dict_action_config_rejected(self, obm):
+        config = {"name": "my_action", "action_config": 42}
+        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, config)
+        assert "[my_action] action_config must be a dictionary" in error
+
+
+class TestFireAction:
+    async def test_read_action_runs(self, obm):
+        await obm.create_buffer("origin", text="data")
+        await _fire_action(obm, {"name": "!read"}, "origin")
+
+    async def test_touch_action_bumps_modified_at(self, obm):
+        await obm.create_buffer("origin", text="data")
+        before = obm.get_buffer("origin").modified_at
+        await _fire_action(obm, {"name": "!touch"}, "origin")
+        assert obm.get_buffer("origin").modified_at > before
+
+    async def test_notify_with_explicit_prompt(self, obm, monkeypatch):
+        await obm.create_buffer("origin", text="data")
+        sent = []
+
+        async def fake_notify(prompt, persistent_thread_id=None):
+            sent.append((prompt, persistent_thread_id))
+
+        monkeypatch.setattr(obm, "notify_agent", fake_notify)
+        await _fire_action(obm, {"name": "!notify", "action_config": {"prompt": "hello"}}, "origin")
+        assert sent == [("hello", None)]
+
+    async def test_notify_without_action_config_is_a_noop(self, obm, monkeypatch):
+        # _fire_action only dispatches !notify when action_config is a dict --
+        # a bare {"name": "!notify"} silently does nothing.
+        await obm.create_buffer("origin", text="data")
+        sent = []
+
+        async def fake_notify(prompt, persistent_thread_id=None):
+            sent.append(prompt)
+
+        monkeypatch.setattr(obm, "notify_agent", fake_notify)
+        await _fire_action(obm, {"name": "!notify"}, "origin")
+        assert sent == []
+
+    async def test_notify_default_prompt_via_empty_action_config(self, obm, monkeypatch):
+        await obm.create_buffer("origin", text="the payload")
+        sent = []
+
+        async def fake_notify(prompt, persistent_thread_id=None):
+            sent.append(prompt)
+
+        monkeypatch.setattr(obm, "notify_agent", fake_notify)
+        await _fire_action(obm, {"name": "!notify", "action_config": {}}, "origin")
+        assert len(sent) == 1
+        assert "the payload" in sent[0]
+        assert "fired at" in sent[0]
+
+    async def test_notify_failure_is_contained(self, obm, monkeypatch):
+        await obm.create_buffer("origin", text="data")
+
+        async def failing_notify(prompt, persistent_thread_id=None):
+            raise RuntimeError("backend down")
+
+        monkeypatch.setattr(obm, "notify_agent", failing_notify)
+        await _fire_action(obm, {"name": "!notify", "action_config": {"prompt": "p"}}, "origin")
+
+    async def test_drop_action_drops_origin_by_default(self, obm):
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[notes]", text="{}")
+        await _fire_action(obm, {"name": "!drop"}, "origin")
+        assert obm.get_buffer("origin") is None
+        # Dropping the origin cascades to the option buffer.
+        assert obm.get_buffer("origin[notes]") is None
+
+    async def test_drop_action_with_explicit_target(self, obm):
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("other", text="x")
+        await _fire_action(obm, {"name": "!drop", "action_config": {"buffer": "other"}}, "origin")
+        assert obm.get_buffer("other") is None
+        assert obm.get_buffer("origin") is not None
+
+    async def test_custom_action_receives_configured_kwargs(self, obm, monkeypatch):
+        calls = []
+
+        async def fake_call(action, kwargs):
+            calls.append((action, kwargs))
+            return {"ok": True}
+
+        # A plain OptionBufferManager has no call_function -- the stub stands in
+        # for a FunctionCaller-derived manager.
+        monkeypatch.setattr(obm, "call_function", fake_call, raising=False)
+        await _fire_action(obm, {"name": "my_action", "kwargs": {"x": 1}}, "origin")
+        assert calls == [("my_action", {"x": 1})]
+
+    async def test_custom_action_failure_is_contained(self, obm, monkeypatch):
+        async def fake_call(action, kwargs):
+            return {"ok": False, "error": "boom"}
+
+        monkeypatch.setattr(obm, "call_function", fake_call, raising=False)
+        await _fire_action(obm, {"name": "my_action"}, "origin")
+
+    async def test_custom_action_dispatches_through_function_caller(self):
+        # The real integration: custom actions resolve through the function
+        # manager, which is why action-capable managers combine in FunctionCaller.
+        class ActionCapable(FunctionCaller, OptionBufferManager):
+            pass
+
+        mgr = ActionCapable(name=f"test-obm-{uuid.uuid4().hex[:8]}")
+        try:
+            calls = []
+
+            async def my_action(x):
+                calls.append(x)
+                return "done"
+
+            await mgr.register_function(my_action)
+            await _fire_action(mgr, {"name": "my_action", "kwargs": {"x": 7}}, "origin")
+            assert calls == [7]
+        finally:
+            mgr._watchdog.stop()
+            shutil.rmtree(mgr.instance_dir, ignore_errors=True)
+
+
+class TestDoNotify:
+    async def test_explicit_prompt_passthrough(self, obm, monkeypatch):
+        sent = []
+
+        async def fake_notify(prompt, persistent_thread_id=None):
+            sent.append((prompt, persistent_thread_id))
+
+        monkeypatch.setattr(obm, "notify_agent", fake_notify)
+        error = await _do_notify(obm, {"prompt": "p", "persistent_thread_id": "t9"}, "origin")
+        assert error is None
+        assert sent == [("p", "t9")]
+
+    async def test_default_prompt_includes_origin_content(self, obm, monkeypatch):
+        await obm.create_buffer("origin", text="the payload")
+        sent = []
+
+        async def fake_notify(prompt, persistent_thread_id=None):
+            sent.append(prompt)
+
+        monkeypatch.setattr(obm, "notify_agent", fake_notify)
+        await _do_notify(obm, {}, "origin")
+        assert len(sent) == 1
+        assert "the payload" in sent[0]
+        assert "fired at" in sent[0]
+
+    async def test_default_prompt_truncated_for_large_content(self, obm, monkeypatch):
+        await obm.create_buffer("origin", text="x" * (obm._MAX_CHUNK_CHARS + 1))
+        sent = []
+
+        async def fake_notify(prompt, persistent_thread_id=None):
+            sent.append(prompt)
+
+        monkeypatch.setattr(obm, "notify_agent", fake_notify)
+        await _do_notify(obm, {}, "origin")
+        assert len(sent) == 1
+        assert "content exceeds" in sent[0]
+        assert "the payload" not in sent[0] and "xxx" not in sent[0]
+
+    async def test_notify_failure_returns_error_string(self, obm, monkeypatch):
+        async def failing_notify(prompt, persistent_thread_id=None):
+            raise RuntimeError("down")
+
+        monkeypatch.setattr(obm, "notify_agent", failing_notify)
+        error = await _do_notify(obm, {"prompt": "p"}, "origin")
+        assert "failed to deliver notification" in error
 

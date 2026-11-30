@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -11,12 +12,12 @@ from petekit.stream.pattern_matchers.regex_condition_factory import (
     _guard_pattern_value,
     _make_condition,
     _validate_pattern_against_sample,
-    _pattern_buffer_name,
     _before_update_condition,
     _before_drop_conditions_list,
-    _before_drop_function_meta,
     _after_update_condition,
     _after_drop_condition,
+    _before_drop_condition_option,
+    _before_drop_from_origin,
     _CONDITION_LIST_BUFFER,
     _REGEX_PATTERN_BUFFER,
     RoutingConditionError,
@@ -110,22 +111,6 @@ class TestValidatePatternAgainstSample:
 
 
 # =============================================================================
-# _pattern_buffer_name
-# =============================================================================
-
-
-class TestPatternBufferName:
-    def test_derives_canonical_buffer_name(self) -> None:
-        result = _pattern_buffer_name("my_condition")
-        assert result == "system:config:regex_condition:my_condition"
-
-    def test_sanitizes_condition_name(self) -> None:
-        result = _pattern_buffer_name("my condition")
-        assert " " not in result
-        assert "mycondition" in result
-
-
-# =============================================================================
 # _before_update_condition
 # =============================================================================
 
@@ -195,16 +180,104 @@ class TestBeforeDropConditionsList:
 
 
 # =============================================================================
-# _before_drop_function_meta
+# _before_drop_condition_option
 # =============================================================================
 
 
-class TestBeforeDropFunctionMeta:
-    def test_returns_error_string_blocks_drop(self) -> None:
-        buf = MockBuffer("system:function:status:my_condition")
-        result = _before_drop_function_meta(MockFactory(), buf, {})
+class TestBeforeDropConditionOption:
+    def test_allows_drop_when_config_invalid(self) -> None:
+        option = MockBuffer("not json", name="STREAM[regex_condition]")
+        factory = MagicMock()
+
+        result = asyncio.run(_before_drop_condition_option(factory, option, {}))
+
+        assert result is None
+
+    def test_allows_drop_when_config_has_no_condition_name(self) -> None:
+        option = MockBuffer(
+            json.dumps({"p1": {"regex": r"^x$", "sample_line": "x"}}),
+            name="STREAM[regex_condition]",
+        )
+        factory = MagicMock()
+
+        result = asyncio.run(_before_drop_condition_option(factory, option, {}))
+
+        assert result is None
+
+    def test_allows_drop_when_condition_not_registered(self) -> None:
+        option = MockBuffer(json.dumps({"condition_name": "my_cond"}), name="STREAM[regex_condition]")
+        factory = MagicMock()
+        factory.has_function.return_value = False
+
+        result = asyncio.run(_before_drop_condition_option(factory, option, {}))
+
+        assert result is None
+
+    def test_rejects_drop_while_references_are_held(self) -> None:
+        option = MockBuffer(json.dumps({"condition_name": "my_cond"}), name="STREAM[regex_condition]")
+        wrapper = MagicMock(_reference_count=2)
+        factory = MagicMock()
+        factory.has_function.return_value = True
+        factory._callables = {"my_cond": wrapper}
+
+        result = asyncio.run(_before_drop_condition_option(factory, option, {}))
+
         assert isinstance(result, str)
-        assert "managed by RegexConditionManager" in result or "cannot be dropped" in result.lower()
+        assert "still in use" in result
+        assert "ref_count=2" in result
+
+    def test_allows_drop_when_no_references_are_held(self) -> None:
+        option = MockBuffer(json.dumps({"condition_name": "my_cond"}), name="STREAM[regex_condition]")
+        wrapper = MagicMock(_reference_count=0)
+        factory = MagicMock()
+        factory.has_function.return_value = True
+        factory._callables = {"my_cond": wrapper}
+
+        result = asyncio.run(_before_drop_condition_option(factory, option, {}))
+
+        assert result is None
+
+
+# =============================================================================
+# _before_drop_from_origin
+# =============================================================================
+
+
+class TestBeforeDropFromOrigin:
+    def test_allows_drop_when_no_option_buffer_exists(self) -> None:
+        origin = MockBuffer("origin content", name="STREAM")
+        factory = MagicMock()
+        factory.get_buffer.return_value = None
+
+        result = asyncio.run(_before_drop_from_origin(factory, origin, {}))
+
+        assert result is None
+
+    def test_rejects_drop_while_references_are_held(self) -> None:
+        origin = MockBuffer("origin content", name="STREAM")
+        option = MockBuffer(json.dumps({"condition_name": "my_cond"}), name="STREAM[regex_condition]")
+        wrapper = MagicMock(_reference_count=1)
+        factory = MagicMock()
+        factory.get_buffer.return_value = option
+        factory._callables = {"my_cond": wrapper}
+
+        result = asyncio.run(_before_drop_from_origin(factory, origin, {}))
+
+        assert isinstance(result, str)
+        assert "still in use" in result
+
+    def test_allows_drop_when_no_references_are_held(self) -> None:
+        origin = MockBuffer("origin content", name="STREAM")
+        option = MockBuffer(json.dumps({"condition_name": "my_cond"}), name="STREAM[regex_condition]")
+        wrapper = MagicMock(_reference_count=0)
+        factory = MagicMock()
+        # Only the option buffer lookup resolves; the old-flow catalog is absent.
+        factory.get_buffer.side_effect = lambda name: option if name == "STREAM[regex_condition]" else None
+        factory._callables = {"my_cond": wrapper}
+
+        result = asyncio.run(_before_drop_from_origin(factory, origin, {}))
+
+        assert result is None
 
 
 # =============================================================================

@@ -168,7 +168,7 @@ class Connector(StreamBufferManager, AgenticObject):
 
         # Guard: reject sends on already-closed connections.
         if handle.closed:
-            await self.disconnect(name, cleanup=True)
+            await self.disconnect(name, drop_buffers=True)
             raise ConnectionError(f"Connection '{name}' is closed. {handle.close_reason}")
 
         # Send: encode text and write to the socket; optionally fix CRLF and drain.
@@ -205,6 +205,6 @@ class Connector(StreamBufferManager, AgenticObject):
                     handle.writer.close()
                     break
                 line = line_bytes.decode("utf-8", errors="replace").rstrip("\n")
-                await self.write_buffer(handle.in_buffer, line)
+                await self.write_buffer(handle.in_buffer, line + "\n")
         except asyncio.CancelledError:
             pass

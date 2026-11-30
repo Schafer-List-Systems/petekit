@@ -6,13 +6,15 @@ import json
 import shutil
 import time
 import uuid
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from peteos.engine import Runner
 
 from petekit import BufferManager
-from petekit.text.buffer_manager import Buffer, BufferEntry, _cluster_lines_to_ranges, _NO_BUFFER_, HookPoint, PatternHook, HookPointRegistry, _STATUS_BUFFER, _diff_buffer_name, _restore_create_buffers
+from petekit.text.buffer_manager import Buffer, BufferEntry, _cluster_lines_to_ranges, _handle_watchdog_created, _handle_watchdog_modified, _NO_BUFFER_, HookPoint, PatternHook, HookPointRegistry, _persist_buffer, _STATUS_BUFFER, _diff_buffer_name, _restore_create_buffers
 
 
 @pytest.fixture
@@ -25,6 +27,15 @@ async def bm(tmp_path, monkeypatch):
     # The Watchdog starts an observer thread with an inotify instance at
     # construction -- stop it or every test leaks one until the limit hits.
     bm_instance._watchdog.stop()
+
+
+@pytest.fixture
+async def persisted_bm():
+    """A BufferManager with real persistence, isolated per test."""
+    manager = BufferManager(name=f"test-bm-{uuid.uuid4().hex[:8]}")
+    yield manager
+    manager._watchdog.stop()
+    shutil.rmtree(manager.instance_dir, ignore_errors=True)
 
 
 class TestBufferManagerBasics:
@@ -1183,3 +1194,89 @@ class TestRestoreHook:
         shutil.rmtree(bmr.instance_dir / "buffer_manager", ignore_errors=True)
         await _restore_create_buffers(bmr)
         assert bmr.get_buffer(_STATUS_BUFFER) is not None
+
+
+class TestWatchdogModifiedRecreate:
+    """The modified watchdog handler re-creates a buffer that the manifest
+    knows but memory lost -- carrying the manifest's own timestamps so the
+    re-persisted entry stays identical."""
+
+    async def test_modified_event_recreates_a_lost_buffer(self, persisted_bm):
+        # Persist a buffer -- the manifest entry and the content file exist.
+        result = await persisted_bm.create_buffer("data", text="content")
+        assert result["ok"]
+        manifest_created_at = persisted_bm._buffer_manifest["data"]["created_at"]
+
+        # Simulate the lost restore: the buffer vanishes from memory while the
+        # manifest entry and the disk file remain.
+        persisted_bm._buffers.pop("data")
+        assert persisted_bm.get_buffer("data") is None
+
+        # The agent touches the file -- the watchdog fires the modified handler.
+        content_path = persisted_bm.instance_dir / "buffer_manager" / "data"
+        event = SimpleNamespace(src_path=str(content_path), is_directory=False)
+        await _handle_watchdog_modified(persisted_bm, event)
+
+        # The buffer is re-created in memory with the disk content.
+        restored = persisted_bm.get_buffer("data")
+        assert restored is not None
+        assert restored.get_text() == "content"
+
+        # The manifest entry is preserved -- the created_at that drives the
+        # restore ordering survives.
+        assert persisted_bm._buffer_manifest["data"]["created_at"] == manifest_created_at
+
+
+class TestTemporaryManifestEntries:
+    """Tests for the temporary manifest entries of atomic buffer writes."""
+
+    @pytest.mark.asyncio
+    async def test_subdirectory_tmp_event_is_filtered(self, tmp_path, caplog):
+        """A created event for the tmp file of a subdirectory buffer is
+        filtered by its temporary manifest entry -- no warning, no crash."""
+        bm = BufferManager()
+        bm._watchdog.stop()
+        persist_dir = tmp_path / "buffer_manager"
+
+        # The persist registers the tmp under its path relative to the
+        # persistence directory -- the same name the handlers derive.
+        with patch(
+            "petekit.text.buffer_manager._get_persistence_dir",
+            return_value=persist_dir,
+        ):
+            with patch(
+                "petekit.text.buffer_manager._get_persistence_manifest",
+                return_value=persist_dir.parent / "buffer_manager.json",
+            ):
+                buffer = Buffer(name="journal_monitor/source.sh:stdout")
+                _persist_buffer(bm, buffer)
+
+                tmp_names = [
+                    name for name, meta in bm._buffer_manifest.items()
+                    if meta.get("kind") == "temporary"
+                ]
+                # One entry per atomic write: the buffer's tmp is registered
+                # under the relative path -- the same name the watchdog
+                # handlers derive for it.
+                assert any(
+                    name.startswith("journal_monitor/source.sh:stdout.")
+                    for name in tmp_names
+                )
+
+                # Simulate the watchdog created event for that tmp file.
+                journal_tmp = next(
+                    name for name in tmp_names
+                    if name.startswith("journal_monitor/source.sh:stdout.")
+                )
+                event = MagicMock(
+                    src_path=str(persist_dir / journal_tmp),
+                    is_directory=False,
+                )
+                await _handle_watchdog_created(bm, event)
+
+        assert "file vanished" not in caplog.text
+        # The entry is removed only by the moved handler.
+        assert any(
+            meta.get("kind") == "temporary"
+            for meta in bm._buffer_manifest.values()
+        )

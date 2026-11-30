@@ -20,7 +20,6 @@ from petekit.stream.notification_manager import (
     before_update_notification_option,
     after_drop_notification_option,
     notify_buffer,
-    _most_recent_persistent_thread,
 )
 
 
@@ -51,8 +50,6 @@ def _make_processor_with_option(
     )
     if notify_agent is not None:
         proc.notify_agent = notify_agent
-    proc._oap_json = {"thread_store": {}}
-    proc._oap_session_store = {}
     return proc
 
 
@@ -104,20 +101,20 @@ class TestValidateNotificationsConfig:
         assert result is not None
         assert "JSON object" in result
 
-    def test_invalid_batch_size_string_returns_error(self):
-        result = _validate_notifications_config("ORIGIN", {"batch_size": "three"})
+    def test_invalid_message_watermark_string_returns_error(self):
+        result = _validate_notifications_config("ORIGIN", {"message_watermark": "three"})
         assert result is not None
-        assert "batch_size" in result
+        assert "message_watermark" in result
         assert "not a valid int" in result
 
-    def test_invalid_batch_size_zero_returns_error(self):
-        result = _validate_notifications_config("ORIGIN", {"batch_size": 0})
+    def test_invalid_message_watermark_zero_returns_error(self):
+        result = _validate_notifications_config("ORIGIN", {"message_watermark": 0})
         assert result is not None
-        assert "batch_size" in result
+        assert "message_watermark" in result
         assert "must be at least 1" in result
 
-    def test_invalid_batch_size_negative_returns_error(self):
-        result = _validate_notifications_config("ORIGIN", {"batch_size": -5})
+    def test_invalid_message_watermark_negative_returns_error(self):
+        result = _validate_notifications_config("ORIGIN", {"message_watermark": -5})
         assert result is not None
         assert "must be at least 1" in result
 
@@ -195,7 +192,7 @@ class TestAfterCreateNotificationOption:
 
     async def test_starts_timer_and_stores_task(self, monkeypatch):
         processor = MagicMock()
-        processor._stream_buffer_notifications_loop = {}
+        processor._stream_buffer_notifications = {}
         option_buffer = MagicMock()
         option_buffer.name = "STREAM[notifications]"
 
@@ -215,9 +212,10 @@ class TestAfterCreateNotificationOption:
 
         await after_create_notification_option(processor, option_buffer, {})
 
-        # Verify a task was stored in the loop dict keyed by the origin buffer name.
-        assert "STREAM" in processor._stream_buffer_notifications_loop
+        # Verify a _Notification with the timer task was stored keyed by the origin buffer name.
+        assert "STREAM" in processor._stream_buffer_notifications
         assert len(started_tasks) == 1
+        assert processor._stream_buffer_notifications["STREAM"].task is started_tasks[0]
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -296,26 +294,28 @@ class TestBeforeUpdateNotificationOption:
 class TestAfterDropNotificationOption:
     async def test_cancels_and_removes_task_from_loop(self):
         processor = MagicMock()
+        notification = MagicMock()
         mock_task = MagicMock()
-        processor._stream_buffer_notifications_loop = {"STREAM": mock_task}
+        notification.task = mock_task
+        processor._stream_buffer_notifications = {"STREAM": notification}
         option_buffer = MagicMock()
         option_buffer.name = "STREAM[notifications]"
 
         await after_drop_notification_option(processor, option_buffer, {})
 
         mock_task.cancel.assert_called_once()
-        assert "STREAM" not in processor._stream_buffer_notifications_loop
+        assert "STREAM" not in processor._stream_buffer_notifications
 
     async def test_no_error_when_no_task_for_buffer(self):
         processor = MagicMock()
-        processor._stream_buffer_notifications_loop = {}
+        processor._stream_buffer_notifications = {}
         option_buffer = MagicMock()
         option_buffer.name = "STREAM[notifications]"
 
         # Should not raise — pop returns None, cancel is never called.
         await after_drop_notification_option(processor, option_buffer, {})
 
-        assert len(processor._stream_buffer_notifications_loop) == 0
+        assert len(processor._stream_buffer_notifications) == 0
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -363,7 +363,7 @@ class TestNotifyBuffer:
     async def test_returns_early_when_batch_threshold_not_met(self):
         # All lines already have agent_at set — nothing unseen.
         proc = _make_processor_with_option(
-            option_text=json.dumps({"batch_size": 1}),
+            option_text=json.dumps({"message_watermark": 1}),
             extra_buffers={
                 "STREAM": MagicMock(
                     lines=[
@@ -400,9 +400,9 @@ class TestNotifyBuffer:
         call_kwargs = proc.notify_agent.call_args[1]
         assert call_kwargs["persistent_thread_id"] == "thread-1"
 
-    async def test_falls_back_to_most_recent_thread_when_not_in_config(self, monkeypatch):
+    async def test_falls_back_to_current_thread_when_not_in_config(self):
         proc = _make_processor_with_option(
-            option_text=json.dumps({"batch_size": 1}),  # No persistent_thread_id in config
+            option_text=json.dumps({"message_watermark": 1}),  # No persistent_thread_id in config
             extra_buffers={
                 "STREAM": MagicMock(
                     lines=[MagicMock(agent_at=None, modified_at=100.0)]
@@ -410,38 +410,10 @@ class TestNotifyBuffer:
             },
             notify_agent=AsyncMock(),
         )
-
-        monkeypatch.setattr(
-            "petekit.stream.notification_manager._most_recent_persistent_thread",
-            lambda obj: "most-recent-thread-id",
-        )
+        proc.get_current_thread_id.return_value = "current-thread-id"
 
         await notify_buffer(proc, "STREAM")
 
         proc.notify_agent.assert_called_once()
         call_kwargs = proc.notify_agent.call_args[1]
-        assert call_kwargs["persistent_thread_id"] == "most-recent-thread-id"
-
-
-# -------------------------------------------------------------------------------------------------------------------- #
-# TestMostRecentPersistentThread                                                                                   #
-# -------------------------------------------------------------------------------------------------------------------- #
-
-class TestMostRecentPersistentThread:
-    def test_returns_none_when_thread_store_empty(self):
-        obj = MagicMock()
-        obj._oap_json = {"thread_store": {}}
-        obj._oap_session_store = {}
-
-        result = _most_recent_persistent_thread(obj)
-
-        assert result is None
-
-    def test_returns_none_when_no_sessions(self):
-        obj = MagicMock()
-        obj._oap_json = {"thread_store": {"t1": "s1"}}
-        obj._oap_session_store = {}  # No sessions in store
-
-        result = _most_recent_persistent_thread(obj)
-
-        assert result is None
+        assert call_kwargs["persistent_thread_id"] == "current-thread-id"

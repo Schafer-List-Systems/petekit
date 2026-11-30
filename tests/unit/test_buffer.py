@@ -1,4 +1,4 @@
-"""Unit tests for petekit.text.buffer — Buffer, BufferEntry, and the pure helpers.
+"""Unit tests for petekit.text.buffer -- Buffer, BufferEntry, and the pure helpers.
 
 These are the data backbone of every BufferManager: alias/clone semantics,
 text assembly with the in-progress-line newline rule, insertion/edition

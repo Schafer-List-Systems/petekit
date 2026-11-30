@@ -11,7 +11,8 @@ from typing import Any
 from peteos.oap.agentic_object import AgenticObject
 
 
-from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint
+from petekit.text.buffer_manager import Buffer, HookPoint
+from petekit.log.logohr import Logohr
 
 
 _logger = logging.getLogger("mailer")
@@ -204,6 +205,8 @@ def _build_email_message(
     message["To"] = to_addr
     if cc_list:
         message["Cc"] = ", ".join(cc_list)
+    if bcc_list:
+        message["Bcc"] = ", ".join(bcc_list)
     if subject:
         message["Subject"] = subject
 
@@ -483,15 +486,18 @@ async def _after_update_header(
     # Build the email message from the draft; bail out if construction fails.
     message_result = _build_email_message(mailer, draft_name, smtp_cfg)
     if isinstance(message_result, str):
-        _logger.error(f"[Mailer] cannot send: {message_result}")
+        await mailer.log("mailer", "error", f"cannot send: {message_result}")
         return True
     if message_result is None:
-        _logger.error(f"[Mailer] cannot send: draft '{draft_name}' has no message content")
+        await mailer.log("mailer", "error", f"cannot send: draft '{draft_name}' has no message content")
         return True
 
     # Send the message via SMTP; report the error if sending fails.
     sender = smtp_cfg.get("sender", "")
     recipients = [header.get("to", "")]
+    # Cc and Bcc recipients ride the SMTP envelope -- the headers alone never deliver mail.
+    recipients += [addr.strip() for addr in header.get("cc", "").split(",") if addr.strip()]
+    recipients += [addr.strip() for addr in header.get("bcc", "").split(",") if addr.strip()]
     send_error = _send_email(smtp_cfg, sender, recipients, message_result)
     if send_error is not None:
         _logger.error(f"[Mailer] send failed: {send_error}")
@@ -665,7 +671,7 @@ async def _after_create_attachment(
     header_name = f"{draft_prefix}/header"
     header_buffer = mailer.get_buffer(header_name)
     if header_buffer is None:
-        _logger.error(f"[Mailer] header buffer '{header_name}' not found")
+        await mailer.log("mailer", "error", f"header buffer '{header_name}' not found")
         return True
 
     # Parse the header JSON; bail out if the content is corrupt.
@@ -673,12 +679,12 @@ async def _after_create_attachment(
     try:
         header = json.loads(header_buffer.get_text() or "{}")
     except json.JSONDecodeError as e:
-        _logger.error(f"[Mailer] header '{header_name}' is not valid JSON: {e}")
+        await mailer.log("mailer", "error", f"header '{header_name}' is not valid JSON: {e}")
         return True
 
     # Reject the update if the header is not a JSON object.
     if not isinstance(header, dict):
-        _logger.error(f"[Mailer] header '{header_name}' is not a JSON object")
+        await mailer.log("mailer", "error", f"header '{header_name}' is not a JSON object")
         return True
 
     # Initialise the attachments list if it is absent, then append this
@@ -730,7 +736,7 @@ async def _after_drop_attachment(
     header_name = f"{draft_prefix}/header"
     header_buffer = mailer.get_buffer(header_name)
     if header_buffer is None:
-        _logger.error(f"[Mailer] header buffer '{header_name}' not found")
+        await mailer.log("mailer", "error", f"header buffer '{header_name}' not found")
         return True
 
     # Parse the header JSON; bail out if the content is corrupt.
@@ -738,12 +744,12 @@ async def _after_drop_attachment(
     try:
         header = json.loads(header_buffer.get_text() or "{}")
     except json.JSONDecodeError as e:
-        _logger.error(f"[Mailer] header '{header_name}' is not valid JSON: {e}")
+        await mailer.log("mailer", "error", f"header '{header_name}' is not valid JSON: {e}")
         return True
 
     # Reject the update if the header is not a JSON object.
     if not isinstance(header, dict):
-        _logger.error(f"[Mailer] header '{header_name}' is not a JSON object")
+        await mailer.log("mailer", "error", f"header '{header_name}' is not a JSON object")
         return True
 
     # Remove the attachment name from the attachments list if it is present.
@@ -771,7 +777,7 @@ async def _after_drop_attachment(
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-class Mailer(BufferManager, AgenticObject):
+class Mailer(Logohr, AgenticObject):
     """I can draft and send emails.
     `doc:mailer` holds details.
     """

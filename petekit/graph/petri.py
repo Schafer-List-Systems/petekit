@@ -30,6 +30,7 @@ from petekit.text.buffer_manager import HookPoint
 from petekit.text.buffer_manager import Buffer
 from petekit.text.option_buffer_manager import _fire_action
 from petekit.text.option_buffer_manager import validate_and_prepare_action_config
+from petekit.log.logohr import Logohr
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -223,7 +224,7 @@ def _get_petri_config_by_node(petri: PetriNetor, node_name: str) -> dict[str, An
     return _get_petri_config(petri, petri_buffer)
 
 
-def _validate_petri_config(
+async def _validate_petri_config(
     petri: PetriNetor,
     config_buffer: Buffer,
     petri_config: dict[str, Any],
@@ -239,11 +240,13 @@ def _validate_petri_config(
 
     # Dispatch the configuration according to the node type
     if petri_config.get("type") == "transition":
-        return _validate_transition_config(petri, config_buffer, petri_config)
+        return await _validate_transition_config(petri, config_buffer, petri_config)
     elif petri_config.get("type") == "place":
         return _validate_place_config(petri, config_buffer, petri_config)
     else:
-        _logger.error(f"[_validate_petri_config] '{node_name}' config error: The type must be either `place` or `transition`")
+        error = f"[PetriNetor] '{node_name}' config error: The type must be either `place` or `transition`"
+        _logger.error(error)
+        return error
 
 
 def _validate_place_config(
@@ -263,7 +266,7 @@ def _validate_place_config(
     return None
 
 
-def _validate_transition_config(
+async def _validate_transition_config(
     petri: PetriNetor,
     config_buffer: Buffer,
     petri_config: dict[str, Any],
@@ -281,12 +284,12 @@ def _validate_transition_config(
             action,
         )
         if error:
-            _logger.error(f"[_validate_transition_config] transition '{node_name}' action config error: {error}")
+            await petri.log("petrinetor", "error", f"transition '{node_name}' action config error: {error}")
 
     # Validate that every predecessor is a place.
     predecessors = get_predecessors(petri, node_name)
     if predecessors is None:
-        _logger.error(f"[_validate_transition_config] node '{node_name}' is not registered in the graph")
+        await petri.log("petrinetor", "error", f"node '{node_name}' is not registered in the graph")
         return f"[PetriNetor] node '{node_name}' has no registered predecessors in the graph (hint: the graph node buffer must be created first)"
 
     # Each predecessor must be a place -- reject the first violation.
@@ -306,7 +309,7 @@ def _validate_transition_config(
     # Validate that every successor is a place.
     successors = get_successors(petri, node_name)
     if successors is None:
-        _logger.error(f"[_validate_transition_config] node '{node_name}' is not registered in the graph")
+        await petri.log("petrinetor", "error", f"node '{node_name}' is not registered in the graph")
         return f"[PetriNetor] node '{node_name}' has no registered successors in the graph (hint: the graph node buffer must be created first)"
 
     # Each successor must be a place -- reject the first violation.
@@ -367,7 +370,7 @@ def _make_transition_action(petri: PetriNetor, node_name: str) -> Callable[[], N
         # Read the current transition config at call time.
         config_or_error = _get_petri_config_by_node(petri, node_name)
         if isinstance(config_or_error, str):
-            _logger.error(f"[_transition_action] '{node_name}' config unreadable: {config_or_error}")
+            await petri.log("petrinetor", "error", f"'{node_name}' config unreadable: {config_or_error}")
             return
 
         # Wait for the earliest-fire delay if one is configured.
@@ -380,7 +383,7 @@ def _make_transition_action(petri: PetriNetor, node_name: str) -> Callable[[], N
             # Re-check fire eligibility after the delay, another transition may have fired.
             can_fire = transition_can_fire(petri, node_name)
             if isinstance(can_fire, str):
-                _logger.error(f"[_transition_action] '{node_name}' fire check failed: {can_fire}")
+                await petri.log("petrinetor", "error", f"'{node_name}' fire check failed: {can_fire}")
                 return
 
             # If the transition cannot fire, leave all pre-place tokens untouched.
@@ -397,7 +400,7 @@ def _make_transition_action(petri: PetriNetor, node_name: str) -> Callable[[], N
             try:
                 await _fire_petri_action(petri, node_name)
             except Exception as e:
-                _logger.error(f"[_transition_action] '{node_name}' action failed: {e}")
+                await petri.log("petrinetor", "error", f"'{node_name}' action failed: {e}")
 
             # Increase the token count of each post-place.
             await _increase_postplaces(petri, node_name, config_or_error)
@@ -422,7 +425,7 @@ async def _fire_petri_action(petri: PetriNetor, node_name: str) -> None:
     # Read the transition config to get the action field.
     config_or_error = _get_petri_config_by_node(petri, node_name)
     if isinstance(config_or_error, str):
-        _logger.error(f"[_fire_action] '{node_name}' config unreadable: {config_or_error}")
+        await petri.log("petrinetor", "error", f"'{node_name}' config unreadable: {config_or_error}")
         return
 
     action = config_or_error.get("action")
@@ -595,7 +598,7 @@ async def _activate_transition(petri: PetriNetor, node_name: str) -> None:
     # Verify the transition entry exists in the registry (registered on create or update).
     transition = petri._petri_transitions.get(node_name)
     if transition is None:
-        _logger.error(f"[_activate_transition] transition '{node_name}' has no entry in the registry")
+        await petri.log("petrinetor", "error", f"transition '{node_name}' has no entry in the registry")
         return
 
     # Reject when the transition is already active.
@@ -609,13 +612,13 @@ async def _activate_transition(petri: PetriNetor, node_name: str) -> None:
     # Locate the transition buffer by node name.
     petri_buffer = petri.get_buffer(_petri_buffer_name_from_node_name(node_name))
     if petri_buffer is None:
-        _logger.error(f"[_activate_transition] buffer for transition '{node_name}' not found")
+        await petri.log("petrinetor", "error", f"buffer for transition '{node_name}' not found")
         return
 
     # Read the petri config from the buffer.
     config_or_error = _get_petri_config(petri, petri_buffer)
     if isinstance(config_or_error, str):
-        _logger.error(f"[_activate_transition] transition '{node_name}' config unreadable: {config_or_error}")
+        await petri.log("petrinetor", "error", f"transition '{node_name}' config unreadable: {config_or_error}")
         return
 
     # Stamp the transition buffer with the activation time and persist the change.
@@ -644,13 +647,13 @@ async def _deactivate_transition(petri: PetriNetor, node_name: str) -> None:
     # Locate the transition buffer by node name.
     petri_buffer = petri.get_buffer(_petri_buffer_name_from_node_name(node_name))
     if petri_buffer is None:
-        _logger.error(f"[_deactivate_transition] buffer for transition '{node_name}' not found")
+        await petri.log("petrinetor", "error", f"buffer for transition '{node_name}' not found")
         return
 
     # Read the petri config from the buffer.
     config_or_error = _get_petri_config(petri, petri_buffer)
     if isinstance(config_or_error, str):
-        _logger.error(f"[_deactivate_transition] transition '{node_name}' config unreadable: {config_or_error}")
+        await petri.log("petrinetor", "error", f"transition '{node_name}' config unreadable: {config_or_error}")
         return
 
     # Remove the activated_at field and persist when it was present.
@@ -664,7 +667,7 @@ async def _deactivate_transition(petri: PetriNetor, node_name: str) -> None:
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-def _before_update_petri_node(
+async def _before_update_petri_node(
     petri: PetriNetor,
     old_buffer: Buffer | None,
     new_buffer: Buffer,
@@ -681,7 +684,7 @@ def _before_update_petri_node(
 
     # Validate that all predecessors and successors are places when
     # this node is a transition, and validate the action config if present.
-    validation_error = _validate_petri_config(
+    validation_error = await _validate_petri_config(
         petri,
         new_buffer,
         config_or_error,
@@ -732,13 +735,21 @@ async def _after_update_petri_node(
     # Reject if the petri config cannot be read.
     petri_config = _get_petri_config(petri, new_buffer)
     if isinstance(petri_config, str):
-        _logger.error(f"[_after_update_petri_node] node '{node_name}' petri config unreadable: {petri_config}")
+        await petri.log("petrinetor", "error", f"node '{node_name}' petri config unreadable: {petri_config}")
         return
 
     # Register the transition and skip post-processing -- no token state to manage here.
     if petri_config.get("type") == "transition":
         # Note: we confirmed the transition was absent before entering this function.
         petri._petri_transitions[node_name] = _Transition(name=node_name)
+
+        # A transition eligible at registration fires immediately -- places configured
+        # before it never run the token-increase path, so nothing else would activate it.
+        can_fire = transition_can_fire(petri, node_name)
+        if isinstance(can_fire, str):
+            await petri.log("petrinetor", "error", f"could not determine fire eligibility for '{node_name}': {can_fire}")
+        elif can_fire is True:
+            await _activate_transition(petri, node_name)
         return
 
     # Determine the new token count.

@@ -10,6 +10,7 @@ new_text.startswith(old_text). The update is rejected if the content check fails
 from __future__ import annotations
 
 import bisect
+import json
 import logging
 import time
 from typing import Any
@@ -34,6 +35,10 @@ _STREAM_SUFFIX = "stream"
 _STREAM_APPEND_ONLY_HOOK = "stream_buffer_manager.append_only"
 _STREAM_DOC_BUFFER = "doc:stream_buffers"
 
+# Maximum number of lines a stream keeps when the option buffer does not
+# declare a window of its own.
+_STREAM_WINDOW_DEFAULT = 1000
+
 _STREAM_DOC = """\
 ## Stream Buffers
 
@@ -57,6 +62,13 @@ Negative floats are relative to the last entry. Positive floats are absolute Uni
 The `my_buffer[stream]` option buffer registers a pre-update hook that rejects any write
 that removes or replaces existing content. The update must be a pure append —
 new text must start with the old text.
+
+### Window
+
+The optional "window" entry in the option buffer caps the number of lines a stream keeps:
+`my_buffer[stream]` containing {"window": 500} keeps the most recent 500 lines — when a
+write would exceed the cap, the oldest lines are cut from the front. Without a window
+entry the default is 1000 lines.
 """
 
 
@@ -128,12 +140,14 @@ def _enforce_append_only(
     new_buffer: Buffer,
     args: dict[str, Any],
 ) -> str | None:
-    """Reject any update that is not a pure append.
+    """Reject any update that is not a pure append, then apply the stream window.
 
     The update is append-only when new_buffer's full text starts with
     old_buffer's full text — no prior content is removed or replaced.
     Additionally, new_buffer must end with a trailing newline to maintain
-    buffer consistency.
+    buffer consistency. Once the update is validated, the window cuts the
+    oldest lines from new_buffer so the stream never exceeds its maximum
+    number of lines — new_buffer is the proposed state that gets committed.
     """
     # Capture the full text of both states to compare containment.
     old_text = old_buffer.get_text()
@@ -152,6 +166,13 @@ def _enforce_append_only(
             f"Append a trailing newline `\n` when writing to streams like '{old_buffer.name}'."
         )
 
+    # Apply the window to the proposed state — the cut drops the oldest lines
+    # while the trailing in-progress line survives, keeping the stream
+    # append-consistent for the next update.
+    window = _stream_window(buffer_manager, old_buffer.name)
+    if len(new_buffer.lines) > window:
+        new_buffer.lines = new_buffer.lines[-window:]
+
 
 # -------------------------------------------------------------------------------------------------------------------- #
 # Guard and registration                                                                       #
@@ -169,6 +190,34 @@ def _stream_option_name(origin_name: str) -> str:
     return f"{origin_name}[{_STREAM_SUFFIX}]"
 
 
+def _stream_window(buffer_manager: BufferManager, origin_name: str) -> int:
+    """Return the window size configured on a stream's option buffer.
+
+    The window caps the number of lines a stream keeps: when an append would
+    exceed it, the oldest lines are cut from the front. Falls back to the
+    default when the option buffer is absent, empty, not a JSON object, or
+    carries no usable "window" entry.
+    """
+    # Locate the option buffer — a missing marker means the default window.
+    option_buffer = buffer_manager.get_buffer(_stream_option_name(origin_name))
+    if option_buffer is None:
+        return _STREAM_WINDOW_DEFAULT
+
+    # Parse the option content — empty or invalid content means the default.
+    try:
+        config = json.loads(option_buffer.get_text())
+    except json.JSONDecodeError:
+        return _STREAM_WINDOW_DEFAULT
+    if not isinstance(config, dict):
+        return _STREAM_WINDOW_DEFAULT
+
+    # Use the configured window only when it is a usable positive integer.
+    window = config.get("window", _STREAM_WINDOW_DEFAULT)
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        return window
+    return _STREAM_WINDOW_DEFAULT
+
+
 def on_create_stream_option_guard(
     buffer_manager: BufferManager,
     buffer: Buffer,
@@ -179,7 +228,8 @@ def on_create_stream_option_guard(
     Validates:
     - The origin buffer exists
     - The origin buffer is not itself a stream (no nested streams)
-    - The JSON content is parseable (empty is fine)
+    - The content is empty or a JSON object whose optional "window" entry
+      is a positive integer
     """
     # Guard: this hook should only fire for NAME[stream] buffers — any other name is a bug in the pattern registration.
     if not _is_stream_option(buffer.name):
@@ -198,6 +248,22 @@ def on_create_stream_option_guard(
     # Reject if the origin buffer is itself a stream — streams cannot nest.
     if _is_stream_option(origin_name):
         return f"Origin buffer '{origin_name}' is already a stream — streams cannot be nested."
+
+    # Validate the option content: empty is fine, otherwise it must be a JSON
+    # object whose optional "window" entry is a positive integer.
+    text = buffer.get_text()
+    if text.strip():
+        try:
+            config = json.loads(text)
+        except json.JSONDecodeError:
+            return f"Option buffer '{buffer.name}' must contain valid JSON."
+        if not isinstance(config, dict):
+            return f"Option buffer '{buffer.name}' must contain a JSON object."
+        window = config.get("window")
+        if window is not None and (
+            not isinstance(window, int) or isinstance(window, bool) or window < 1
+        ):
+            return f"Option buffer '{buffer.name}': 'window' must be a positive integer."
 
 
 def on_stream_option_created(

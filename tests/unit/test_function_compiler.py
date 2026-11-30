@@ -33,7 +33,7 @@ class TestFunctionCompilerBasic:
         entry = fc.get_function("add")
         assert entry["ok"] is True
         func = entry["callable"]
-        result = func(2, 3)
+        result = await func(2, 3)
         assert result == 5
 
     async def test_callable_execution_returns_correct_value(self, fc):
@@ -45,7 +45,7 @@ class TestFunctionCompilerBasic:
         entry = fc.get_function("add")
         assert entry["ok"] is True
         func = entry["callable"]
-        result = func(3, 5)
+        result = await func(3, 5)
         assert result == 8
 
     async def test_signature_matches_source_function(self, fc):
@@ -77,8 +77,8 @@ class TestFunctionCompilerBasic:
         add_entry = fc.get_function("add")
         mul_entry = fc.get_function("mul")
 
-        assert add_entry["callable"](2, 3) == 5
-        assert mul_entry["callable"](2, 3) == 6
+        assert await add_entry["callable"](2, 3) == 5
+        assert await mul_entry["callable"](2, 3) == 6
 
 
 class TestFunctionCompilerErrors:
@@ -124,18 +124,28 @@ class TestFunctionCompilerDropFunction:
         await fc.drop_function("to_drop")
         assert fc.get_function("to_drop")["ok"] is False
 
-    async def test_drop_function_removes_code_buffer(self, fc):
-        """After drop, the source code buffer is gone."""
+    async def test_drop_function_keeps_code_buffer(self, fc):
+        """Dropping the function unregisters it, but the source code buffer stays."""
         await fc.create_buffer(
             "system:code:with_code",
             text="def with_code(): pass\n",
         )
-        buf_result = fc._read_buffer("system:code:with_code")
-        assert buf_result["ok"] is True
+        assert fc.get_buffer("system:code:with_code") is not None
 
         await fc.drop_function("with_code")
-        buf_result = fc._read_buffer("system:code:with_code")
-        assert buf_result["ok"] is False
+        assert fc.get_buffer("system:code:with_code") is not None
+
+    async def test_code_buffer_drop_cascades_to_function(self, fc):
+        """Dropping the code buffer cascades: the callable is unregistered."""
+        await fc.create_buffer(
+            "system:code:cascaded",
+            text="def cascaded(): pass\n",
+        )
+        assert fc.get_function("cascaded")["ok"] is True
+
+        result = await fc.drop_buffer("system:code:cascaded")
+        assert result["ok"] is True
+        assert fc.get_function("cascaded")["ok"] is False
 
 
 class TestFunctionCompilerStableWrapper:

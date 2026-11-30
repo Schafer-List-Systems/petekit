@@ -14,7 +14,7 @@ _logger = logging.getLogger("grapher")
 from petekit.text.buffer_manager import Buffer
 from petekit.text.buffer_manager import BufferManager
 from petekit.text.buffer_manager import HookPoint
-from petekit.text.option_buffer_manager import OptionBufferManager
+from petekit.log.logohr import Logohr
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -261,7 +261,7 @@ async def _after_update_node(
     # Get the new buffer config -- reject invalid or empty buffers.
     new_config_or_error = _get_node_config(new_buffer)
     if isinstance(new_config_or_error, str):
-        _logger.error(f"[_after_update_node] {new_config_or_error}")
+        await grapher.log("grapher", "error", f"{new_config_or_error}")
         return
     new_config = new_config_or_error
 
@@ -270,7 +270,7 @@ async def _after_update_node(
     if old_buffer is not None:
         old_config_or_error = _get_node_config(old_buffer)
         if isinstance(old_config_or_error, str):
-            _logger.error(f"[_after_update_node] {old_config_or_error}")
+            await grapher.log("grapher", "error", f"{old_config_or_error}")
         else:
             old_config = old_config_or_error
 
@@ -299,7 +299,7 @@ async def _after_update_node(
     for successor_name in added_successors:
         error = _add_successor(grapher, node, successor_name)
         if error:
-            _logger.error(f"[_after_update_node] {error}")
+            await grapher.log("grapher", "error", f"{error}")
 
 
 async def _after_drop_node(
@@ -349,7 +349,7 @@ async def _after_drop_node(
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-class Grapher(OptionBufferManager, AgenticObject):
+class Grapher(Logohr, AgenticObject):
     """I manage graph data structures and provide traversal and pathfinding operations."""
 
     def __init__(self, **kwargs: Any) -> None:

@@ -54,7 +54,7 @@ class TextEditor(BufferManager, AgenticObject):
                 content = f.read()
             mtime = os.path.getmtime(abs_path)
             # Side effect: stamp the expected state so store_text can enforce the mtime guard.
-            self.expected_file_state[abs_path] = ExpectedFileData(mtime=mtime, content=content.splitlines())
+            self.expected_file_state[abs_path] = ExpectedFileData(mtime=mtime, content=content.split("\n"))
 
             # Create the buffer and return the buffer identity to the caller.
             key = f"file:{abs_path}"
@@ -98,7 +98,7 @@ class TextEditor(BufferManager, AgenticObject):
                     try:
                         with open(abs_path, "r", encoding="utf-8") as f:
                             disk_content = f.read()
-                        disk_lines = disk_content.splitlines()
+                        disk_lines = disk_content.split("\n")
                     except Exception:
                         pass
                     base = self.expected_file_state[abs_path].content
@@ -178,7 +178,7 @@ class TextEditor(BufferManager, AgenticObject):
             try:
                 with open(abs_path, "r", encoding="utf-8") as f:
                     disk_content = f.read()
-                disk_lines = disk_content.splitlines()
+                disk_lines = disk_content.split("\n")
             except Exception as e:
                 return {"ok": False, "error": f"reading file: {type(e).__name__}: {e}"}
 
@@ -215,5 +215,5 @@ class TextEditor(BufferManager, AgenticObject):
             lineterm="",
         ))
         diff_text = "\n".join(diff_lines)
-        await self.create_buffer(diff_name, text=diff_text)
+        await self.create_buffer(diff_name, text=diff_text, overwrite=True)
         return {"ok": True, "diff_buffer": diff_name, "lines": len(diff_lines)}

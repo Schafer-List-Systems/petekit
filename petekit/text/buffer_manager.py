@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,8 @@ from .buffer import (
 
 from peteos.oap.agentic_object import AgenticObject
 from peteos import tool, sandbox
+from peteos.utils.atomic import atomic_write_text
+from watchdog.events import FileMovedEvent
 from peteos.engine import Runner
 from peteos.utils import get_logger
 from peteos.utils.watchdog import Watchdog
@@ -353,7 +356,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         # If any legacy files were present, persist the merged manifest to disk
         # and delete the old per-buffer manifest files now that they are migrated.
         if legacy:
-            manifest_path.write_text(json.dumps(self._buffer_manifest, indent=2))
+            atomic_write_text(manifest_path, json.dumps(self._buffer_manifest, indent=2))
             for old_manifest_path in legacy_paths:
                 old_manifest_path.unlink(missing_ok=True)
     else:
@@ -362,7 +365,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         if not legacy:
             return
         self._buffer_manifest = legacy
-        manifest_path.write_text(json.dumps(self._buffer_manifest, indent=2))
+        atomic_write_text(manifest_path, json.dumps(self._buffer_manifest, indent=2))
         for old_manifest_path in legacy_paths:
             old_manifest_path.unlink(missing_ok=True)
 
@@ -381,9 +384,9 @@ async def _restore_create_buffers(self: BufferManager) -> None:
     # Sort by creation time so that buffers are restored oldest first.
     valid_manifests.sort(key=lambda x: x[0])
 
-    # Restore each buffer from its manifest — oldest first. The per-buffer persists
+    # Restore each buffer from its manifest -- oldest first. The per-buffer persists
     # update the in-memory manifest; the file write is deferred to once after the
-    # loop — an O(n) manifest write per creation is O(n²) overall.
+    # loop -- an O(n) manifest write per creation is O(n^2) overall.
     self._defer_manifest_write = True
     try:
         total_manifest_entries = len(valid_manifests)
@@ -393,7 +396,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
             created_at = meta.get("created_at")
             modified_at = meta.get("modified_at")
 
-            # Guard: skip if the content file is absent — nothing to restore.
+            # Guard: skip if the content file is absent -- nothing to restore.
             content_path = dir / name
             if not content_path.exists():
                 continue
@@ -409,7 +412,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
             try:
                 await _create_buffer_implementation(self, name, text, False, metadata)
             except Exception as e:
-                # Best-effort: non-critical restore — log and continue.
+                # Best-effort: non-critical restore -- log and continue.
                 logging.warning(f"[_restore_create_buffers] failed to restore buffer '{name}': {e}")
                 continue
 
@@ -417,7 +420,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
     finally:
         self._defer_manifest_write = False
 
-    # Flush the manifest once — hooks fired during restoration may have created
+    # Flush the manifest once -- hooks fired during restoration may have created
     # or updated buffers, so the in-memory manifest is authoritative here.
     _write_manifest(self)
 
@@ -479,14 +482,33 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         recursive=True,
     )
 
+    # Register a watch for moved events so atomic writes (tmp swapped onto the
+    # target) are recognized: the moved event is the completion signal for an
+    # atomic write, and it removes the tmp's temporary manifest entry.
+    async def _dispatch_moved(event: FileSystemEvent) -> None:
+        if event.is_directory:
+            return
+        await _handle_watchdog_moved(self, event)
+
+    # Set up a recursive watch on the persistence directory for moved file events.
+    await self._watchdog.watch(
+        name="buffer_file_moved",
+        path=_get_persistence_dir(self),
+        callback=_dispatch_moved,
+        events={"moved"},
+        recursive=True,
+    )
+
 
 def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
     """Write buffer content and metadata to disk for persistence.
 
-    Updates the buffer manifest in memory, writes the global manifest to disk,
-    then writes the buffer content file. The manifest is persisted first so that
-    a watchdog seeing only the content file is a no-op — the manifest is not yet
-    present for that buffer.
+    Updates the buffer manifest in memory. The global manifest on disk is
+    rewritten only when this buffer is new -- an update changes nothing the
+    manifest holds that is worth an O(n) rewrite, and dropping the buffer
+    realizes itself on the next reload because the restore skips entries
+    without a content file. The content file is always written -- it is the
+    durable per-buffer data.
     """
     # Ensure the persistence directory for this buffer manager exists.
     dir = _get_persistence_dir(bm)
@@ -496,6 +518,7 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
     buffer_path = dir / buffer.name
 
     # Register the buffer metadata in the in-memory buffer manifest.
+    is_new = buffer.name not in bm._buffer_manifest
     bm._buffer_manifest[buffer.name] = {
         "kind": "buffer",
         "name": buffer.name,
@@ -504,11 +527,11 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
         "modified_at": buffer.modified_at,
     }
 
-    # Update the global manifest on disk — deferred while a bulk restore is in
-    # flight: the in-memory manifest is current, and _restore_create_buffers
-    # flushes it once after the last buffer. Content files are always written —
-    # they are the durable per-buffer data.
-    if not bm._defer_manifest_write:
+    # Update the global manifest on disk -- only for new buffers, and deferred
+    # while a bulk restore is in flight: the in-memory manifest is current, and
+    # _restore_create_buffers flushes it once after the last buffer. Content
+    # files are always written -- they are the durable per-buffer data.
+    if is_new and not bm._defer_manifest_write:
         _write_manifest(bm)
 
     # Write content second
@@ -520,9 +543,26 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
         old_text = buffer_path.read_text().replace("\r\n", "\n")
         new_text = new_text.replace("\r\n", "\n")
         if len(old_text) != len(new_text) or old_text != new_text:
-            buffer_path.write_text(new_text)
+            _atomic_write_buffer_file(bm, buffer_path, new_text)
     else:
-        buffer_path.write_text(new_text)
+        _atomic_write_buffer_file(bm, buffer_path, new_text)
+
+
+def _atomic_write_buffer_file(bm: BufferManager, buffer_path: Path, text: str) -> None:
+    """Write a buffer content file atomically.
+
+    Generates a unique temporary file name with an extremely low likelihood
+    of conflicting with an existing buffer file, registers it in the manifest
+    with the kind that marks it temporary, and passes it to the atomic write.
+    The watchdog handlers ignore events for temporary names; the moved event
+    removes the entry once the swap is complete.
+    """
+    tmp_path = buffer_path.parent / f"{buffer_path.name}.{uuid.uuid4().hex}.tmp"
+    # Register under the name the watchdog handlers derive -- the path
+    # relative to the persistence directory -- so the filter matches.
+    tmp_name = _buffer_name_from_event_path(str(tmp_path), _get_persistence_dir(bm))
+    bm._buffer_manifest[tmp_name] = {"kind": "temporary"}
+    atomic_write_text(buffer_path, text, tmp_path=tmp_path)
 
 
 def _drop_persisted_buffer(bm: BufferManager, buffer_name: str) -> None:
@@ -540,8 +580,7 @@ def _drop_persisted_buffer(bm: BufferManager, buffer_name: str) -> None:
 
     # Write the updated global manifest to disk — a watchdog seeing only the
     # content file deleted is a no-op since the buffer is no longer in the manifest.
-    manifest_path = _get_persistence_manifest(bm)
-    manifest_path.write_text(json.dumps(bm._buffer_manifest, indent=2))
+    _write_manifest(bm)
 
     # Delete content second — the manifest entry is already gone, so this delete
     # event is ignored by the watchdog.
@@ -553,9 +592,15 @@ def _write_manifest(bm: BufferManager) -> None:
 
     A watchdog seeing only a content file is a no-op while the manifest is not
     yet written, so the manifest is always written before the content file.
+    Temporary entries are runtime facts and are excluded from persistence.
     """
     manifest_path = _get_persistence_manifest(bm)
-    manifest_path.write_text(json.dumps(bm._buffer_manifest, indent=2))
+    persistable = {
+        name: meta
+        for name, meta in bm._buffer_manifest.items()
+        if meta.get("kind") != "temporary"
+    }
+    atomic_write_text(manifest_path, json.dumps(persistable, indent=2))
 
 
 def _make_persist_buffer_hook(bm: BufferManager) -> AfterUpdateBuffer:
@@ -578,12 +623,18 @@ def _make_persist_buffer_hook(bm: BufferManager) -> AfterUpdateBuffer:
 async def _handle_watchdog_created(bm: BufferManager, event: FileSystemEvent) -> None:
     """Recreate a buffer in memory when a new file appears on disk."""
     # Extract the file path from the event -- this is the buffer file that appeared.
-    buffer_path = Path(event.src_path)
+    await _sync_file_to_buffer(bm, Path(event.src_path))
 
-    # Skip manifest files -- they are a side-effect of persist_buffer, not a
-    # separate buffer event to act on.
+
+async def _sync_file_to_buffer(bm: BufferManager, buffer_path: Path) -> None:
+    """Create a buffer in memory from a file on disk.
+
+    Skips when the buffer already exists in memory or a manifest entry exists
+    for it. Tolerates a file that vanished between the event and this read --
+    an in-flight artifact of an atomic write has nothing left to buffer.
+    """
     # Extract the buffer name from the file path -- the file name is the buffer name.
-    buffer_name = _buffer_name_from_event_path(event.src_path, _get_persistence_dir(bm))
+    buffer_name = _buffer_name_from_event_path(str(buffer_path), _get_persistence_dir(bm))
 
     # Skip when the buffer already exists in memory -- no need to recreate it.
     if buffer_name in bm._buffers:
@@ -597,8 +648,16 @@ async def _handle_watchdog_created(bm: BufferManager, event: FileSystemEvent) ->
 
     # Read the file content and timestamps from disk -- the file content becomes
     # the buffer text, the stat timestamps become the buffer created_at/modified_at.
-    file_text = buffer_path.read_text()
-    metadata = _buffer_timestamps_from_disk(buffer_path)
+    # A file that vanished between the event and this read was an in-flight
+    # artifact of an atomic write -- there is nothing left to buffer.
+    try:
+        file_text = buffer_path.read_text()
+        metadata = _buffer_timestamps_from_disk(buffer_path)
+    except FileNotFoundError:
+        _logger.warning(
+            f"[_handle_watchdog_created] file vanished before it could be buffered: {buffer_path}"
+        )
+        return
 
     # Create the buffer in memory, passing the disk timestamps through.
     result = await _create_buffer_implementation(
@@ -637,6 +696,12 @@ async def _handle_watchdog_modified(bm: BufferManager, event: FileSystemEvent) -
         await _handle_watchdog_created(bm, event)
         return
 
+    # A temporary entry marks the file as an in-flight artifact of an atomic
+    # write -- the buffer manager wrote it itself, memory is current, and the
+    # moved event removes the entry. Nothing to handle.
+    if manifest.get("kind") == "temporary":
+        return
+
     # Read the new content from the disk file -- this is what the buffer will be
     # updated to.
     disk_text = buffer_path.read_text()
@@ -644,6 +709,26 @@ async def _handle_watchdog_modified(bm: BufferManager, event: FileSystemEvent) -
     # Get the current buffer text from memory -- this is the original state that
     # the patch will be applied to.
     current_buffer = bm.get_buffer(buffer_name)
+
+    # The manifest knows this buffer but memory lost it -- a failed or skipped
+    # restore left the manifest entry behind. Re-create the buffer from the disk
+    # file, carrying the manifest's own timestamps so the re-persisted manifest
+    # entry stays identical and the restore ordering survives.
+    if current_buffer is None:
+        metadata = {
+            "created_at": manifest.get("created_at"),
+            "modified_at": manifest.get("modified_at") or manifest.get("created_at"),
+        }
+        result = await _create_buffer_implementation(
+            bm, buffer_name, disk_text, False, metadata
+        )
+        if isinstance(result, dict) and not result.get("ok", False):
+            _logger.error(
+                f"[_handle_watchdog_modified] failed to re-create buffer '{buffer_name}': "
+                f"{result.get('error', 'unknown')}"
+            )
+        return
+
     current_text = current_buffer.get_text() if current_buffer else ""
 
     # Skip when the buffer in memory already matches the file on disk -- the disk
@@ -711,7 +796,26 @@ async def _handle_watchdog_deleted(bm: BufferManager, event: FileSystemEvent) ->
             f"{drop_result.get('error', 'unknown')} -- restoring file on disk"
         )
         restored_text = buffer_path.read_text()
-        buffer_path.write_text(restored_text)
+        atomic_write_text(buffer_path, restored_text)
+
+
+async def _handle_watchdog_moved(bm: BufferManager, event: FileMovedEvent) -> None:
+    """Handle a rename: the tmp is gone, the complete file exists at dest.
+
+    A temporary manifest entry for the source has served its purpose and is
+    removed. The destination file is synced into memory like a created file
+    -- its guards skip buffers that are already current in memory.
+    """
+    # Remove a temporary manifest entry for the source -- the artifact is gone.
+    src_name = _buffer_name_from_event_path(event.src_path, _get_persistence_dir(bm))
+    meta = bm._buffer_manifest.get(src_name)
+    if meta is not None and meta.get("kind") == "temporary":
+        bm._buffer_manifest.pop(src_name, None)
+
+    # The complete file at the destination is synced into memory like a
+    # created file -- its guards skip buffers that are already current.
+    if not event.is_directory:
+        await _sync_file_to_buffer(bm, Path(event.dest_path))
 
 
 # --------------------------------------------------------------------------------------------------
@@ -969,7 +1073,7 @@ class BufferManager(AgenticObject):
 
     # Set while the restore hook bulk-restores buffers: the in-memory manifest is
     # current throughout, and the manifest file is flushed once after the last
-    # buffer instead of once per buffer — an O(n) write per creation is O(n²) overall.
+    # buffer instead of once per buffer -- an O(n) write per creation is O(n^2) overall.
     _defer_manifest_write = False
 
     def __init__(self, **kwargs: Any) -> None:
