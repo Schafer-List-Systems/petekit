@@ -8,7 +8,7 @@ version = "0.5.98"
 description = "PeteOS Kit — agentic building blocks for streams, text, and images"
 requires-python = ">=3.10"
 dependencies = [
-    "peteos>=0.6.27",
+    "peteos>=0.6.30",
     "paatch",
     "diff-match-patch",
     "jsonpatch",

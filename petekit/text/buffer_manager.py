@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from .buffer import (
 from peteos.oap.agentic_object import AgenticObject
 from peteos import tool, sandbox
 from peteos.utils.atomic import atomic_write_text
+from watchdog.events import FileMovedEvent
 from peteos.engine import Runner
 from peteos.utils import get_logger
 from peteos.utils.watchdog import Watchdog
@@ -480,6 +482,23 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         recursive=True,
     )
 
+    # Register a watch for moved events so atomic writes (tmp swapped onto the
+    # target) are recognized: the moved event is the completion signal for an
+    # atomic write, and it removes the tmp's temporary manifest entry.
+    async def _dispatch_moved(event: FileSystemEvent) -> None:
+        if event.is_directory:
+            return
+        await _handle_watchdog_moved(self, event)
+
+    # Set up a recursive watch on the persistence directory for moved file events.
+    await self._watchdog.watch(
+        name="buffer_file_moved",
+        path=_get_persistence_dir(self),
+        callback=_dispatch_moved,
+        events={"moved"},
+        recursive=True,
+    )
+
 
 def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
     """Write buffer content and metadata to disk for persistence.
@@ -521,9 +540,26 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
         old_text = buffer_path.read_text().replace("\r\n", "\n")
         new_text = new_text.replace("\r\n", "\n")
         if len(old_text) != len(new_text) or old_text != new_text:
-            atomic_write_text(buffer_path, new_text)
+            _atomic_write_buffer_file(bm, buffer_path, new_text)
     else:
-        atomic_write_text(buffer_path, new_text)
+        _atomic_write_buffer_file(bm, buffer_path, new_text)
+
+
+def _atomic_write_buffer_file(bm: BufferManager, buffer_path: Path, text: str) -> None:
+    """Write a buffer content file atomically.
+
+    Generates a unique temporary file name with an extremely low likelihood
+    of conflicting with an existing buffer file, registers it in the manifest
+    with the kind that marks it temporary, and passes it to the atomic write.
+    The watchdog handlers ignore events for temporary names; the moved event
+    removes the entry once the swap is complete.
+    """
+    tmp_path = buffer_path.parent / f"{buffer_path.name}.{uuid.uuid4().hex}.tmp"
+    # Register under the name the watchdog handlers derive -- the path
+    # relative to the persistence directory -- so the filter matches.
+    tmp_name = _buffer_name_from_event_path(str(tmp_path), _get_persistence_dir(bm))
+    bm._buffer_manifest[tmp_name] = {"kind": "temporary"}
+    atomic_write_text(buffer_path, text, tmp_path=tmp_path)
 
 
 def _drop_persisted_buffer(bm: BufferManager, buffer_name: str) -> None:
@@ -541,8 +577,7 @@ def _drop_persisted_buffer(bm: BufferManager, buffer_name: str) -> None:
 
     # Write the updated global manifest to disk — a watchdog seeing only the
     # content file deleted is a no-op since the buffer is no longer in the manifest.
-    manifest_path = _get_persistence_manifest(bm)
-    atomic_write_text(manifest_path, json.dumps(bm._buffer_manifest, indent=2))
+    _write_manifest(bm)
 
     # Delete content second — the manifest entry is already gone, so this delete
     # event is ignored by the watchdog.
@@ -554,9 +589,15 @@ def _write_manifest(bm: BufferManager) -> None:
 
     A watchdog seeing only a content file is a no-op while the manifest is not
     yet written, so the manifest is always written before the content file.
+    Temporary entries are runtime facts and are excluded from persistence.
     """
     manifest_path = _get_persistence_manifest(bm)
-    atomic_write_text(manifest_path, json.dumps(bm._buffer_manifest, indent=2))
+    persistable = {
+        name: meta
+        for name, meta in bm._buffer_manifest.items()
+        if meta.get("kind") != "temporary"
+    }
+    atomic_write_text(manifest_path, json.dumps(persistable, indent=2))
 
 
 def _make_persist_buffer_hook(bm: BufferManager) -> AfterUpdateBuffer:
@@ -579,12 +620,18 @@ def _make_persist_buffer_hook(bm: BufferManager) -> AfterUpdateBuffer:
 async def _handle_watchdog_created(bm: BufferManager, event: FileSystemEvent) -> None:
     """Recreate a buffer in memory when a new file appears on disk."""
     # Extract the file path from the event -- this is the buffer file that appeared.
-    buffer_path = Path(event.src_path)
+    await _sync_file_to_buffer(bm, Path(event.src_path))
 
-    # Skip manifest files -- they are a side-effect of persist_buffer, not a
-    # separate buffer event to act on.
+
+async def _sync_file_to_buffer(bm: BufferManager, buffer_path: Path) -> None:
+    """Create a buffer in memory from a file on disk.
+
+    Skips when the buffer already exists in memory or a manifest entry exists
+    for it. Tolerates a file that vanished between the event and this read --
+    an in-flight artifact of an atomic write has nothing left to buffer.
+    """
     # Extract the buffer name from the file path -- the file name is the buffer name.
-    buffer_name = _buffer_name_from_event_path(event.src_path, _get_persistence_dir(bm))
+    buffer_name = _buffer_name_from_event_path(str(buffer_path), _get_persistence_dir(bm))
 
     # Skip when the buffer already exists in memory -- no need to recreate it.
     if buffer_name in bm._buffers:
@@ -644,6 +691,12 @@ async def _handle_watchdog_modified(bm: BufferManager, event: FileSystemEvent) -
     manifest = _try_read_manifest(bm, buffer_name)
     if manifest is None:
         await _handle_watchdog_created(bm, event)
+        return
+
+    # A temporary entry marks the file as an in-flight artifact of an atomic
+    # write -- the buffer manager wrote it itself, memory is current, and the
+    # moved event removes the entry. Nothing to handle.
+    if manifest.get("kind") == "temporary":
         return
 
     # Read the new content from the disk file -- this is what the buffer will be
@@ -741,6 +794,25 @@ async def _handle_watchdog_deleted(bm: BufferManager, event: FileSystemEvent) ->
         )
         restored_text = buffer_path.read_text()
         atomic_write_text(buffer_path, restored_text)
+
+
+async def _handle_watchdog_moved(bm: BufferManager, event: FileMovedEvent) -> None:
+    """Handle a rename: the tmp is gone, the complete file exists at dest.
+
+    A temporary manifest entry for the source has served its purpose and is
+    removed. The destination file is synced into memory like a created file
+    -- its guards skip buffers that are already current in memory.
+    """
+    # Remove a temporary manifest entry for the source -- the artifact is gone.
+    src_name = _buffer_name_from_event_path(event.src_path, _get_persistence_dir(bm))
+    meta = bm._buffer_manifest.get(src_name)
+    if meta is not None and meta.get("kind") == "temporary":
+        bm._buffer_manifest.pop(src_name, None)
+
+    # The complete file at the destination is synced into memory like a
+    # created file -- its guards skip buffers that are already current.
+    if not event.is_directory:
+        await _sync_file_to_buffer(bm, Path(event.dest_path))
 
 
 # --------------------------------------------------------------------------------------------------
