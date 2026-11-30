@@ -23,6 +23,8 @@ dist/
 
 # Playwright
 .playwright-mcp/
+.peteos/
+peteos.json
 
 # Project-specific
 .markdown-collab/

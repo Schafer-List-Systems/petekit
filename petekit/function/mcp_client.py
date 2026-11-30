@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import keyword
 import logging
+import re
 
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -12,6 +14,7 @@ from typing import Any, Callable
 from mcp import Client
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 from mcp_types import TextContent, Tool
 
 from peteos.oap.agentic_object import AgenticObject
@@ -52,6 +55,20 @@ There are two ways to configure a connection — URL mode or command mode.
 
 - `url` --  required; the full URL to the MCP server (http, https, or ws)
 - `active` --  write `true` to connect; write `false` to disconnect
+
+Optional headers for URL mode:
+
+```json
+{{
+  "url": "http://localhost:3000",
+  "headers": {{"Authorization": "Bearer <token>"}},
+  "active": false
+}}
+```
+
+- `headers` --  optional; object of HTTP headers sent with every request
+  to the server, e.g. for `Authorization`. Only valid with `url`.
+  Changing `headers` while the connection is active reconnects it.
 
 #### Command mode — stdio (subprocess)
 
@@ -136,15 +153,32 @@ resources, and prompts are re-registered.
 _logger = logging.getLogger("mcp_client")
 
 
+def _sanitize_param_name(name: str) -> str:
+    """Map an MCP tool parameter name to a valid Python keyword-argument name.
+
+    JSON Schema property names may contain characters or words that are not
+    valid Python identifiers (e.g. the keyword `as` or `content-type`).
+    Invalid names are rewritten with underscores; the wrapper maps the
+    sanitized name back to the original when calling the tool.
+    """
+    sanitized = re.sub(r"\W", "_", name)
+    if keyword.iskeyword(sanitized) or not sanitized[0].isidentifier():
+        sanitized = f"{sanitized}_"
+    return sanitized
+
+
 @dataclass
 class _ConnectionContext:
     """Holds the entered MCP Client and its session for the lifetime of a connection.
 
     The client is entered once in _open_mcp_client and exited once in _close_mcp_client.
     Callers (e.g. the tool wrapper) use ctx.session to make calls without re-entering.
+    http_client optionally holds the entered custom HTTP client used by a URL-mode
+    connection; it is exited after the MCP client on teardown.
     """
     client: Client
     session: ClientSession
+    http_client: Any = None
 
 
 async def _on_session_terminated(
@@ -185,6 +219,24 @@ async def _on_session_terminated(
             text=json.dumps(config, indent=2, ensure_ascii=False),
             overwrite=True,
         )
+
+
+async def _exit_connection_context(ctx: _ConnectionContext) -> None:
+    """Exit the MCP client and any custom HTTP client, swallowing teardown errors.
+
+    The MCP client is exited first, then the optional HTTP client in reverse
+    entry order. Every exception is ignored so teardown never aborts cleanup.
+    """
+    try:
+        await ctx.client.__aexit__(None, None, None)
+    except Exception:
+        pass
+
+    if ctx.http_client is not None:
+        try:
+            await ctx.http_client.__aexit__(None, None, None)
+        except Exception:
+            pass
 
 
 def _config_buffer_name(name: str) -> str:
@@ -235,14 +287,29 @@ async def _open_mcp_client(
     """Open and register an MCP connection for the given connection name and config.
 
     The config must contain either a `url` or a `command` with `args`.
+    In URL mode the config may additionally carry a `headers` object whose
+    entries are sent as HTTP headers on every request to the server.
     Stores the connection context in mcp_client._connections[name].
     The connection is established by entering the client context.
     """
+    http_client: Any = None
+
     # Determine which transport mode applies based on the config fields.
     if "url" in config:
-        # URL mode — HTTP/SSE or WebSocket; construct with the URL string.
+        # URL mode — HTTP/SSE; construct with the URL string.
         url = config["url"]
-        client = Client(url)
+
+        # When headers are configured, build a custom HTTP client that stamps
+        # them onto every request and enter it so its connections are managed.
+        # The SDK helper applies the MCP-recommended timeouts; a bare
+        # AsyncClient would default to a 5s total timeout that breaks SSE.
+        headers = config.get("headers")
+        if headers:
+            http_client = create_mcp_http_client(headers=headers)
+            await http_client.__aenter__()
+            client = Client(streamable_http_client(url, http_client=http_client))
+        else:
+            client = Client(url)
     else:
         # Command mode — stdio (subprocess); construct with StdioServerParameters.
         command = config["command"]
@@ -251,8 +318,17 @@ async def _open_mcp_client(
         client = Client(params)
 
     # Enter the client context and store the connection context on success.
-    await client.__aenter__()
-    mcp_client._connections[name] = _ConnectionContext(client, client.session)
+    # On failure, unwind the custom HTTP client so no connection is leaked.
+    try:
+        await client.__aenter__()
+    except Exception:
+        if http_client is not None:
+            try:
+                await http_client.__aexit__(type(client), client, None)
+            except Exception:
+                pass
+        raise
+    mcp_client._connections[name] = _ConnectionContext(client, client.session, http_client)
 
     # List available tools, resources, and prompts from the connected MCP server.
     caps = client.server_capabilities
@@ -284,10 +360,16 @@ async def _open_mcp_client(
     # For each tool, create a detail buffer at mcp:<name>:tools/<tool_name>.
     # Serialize the tool object directly and write it as JSON.
     for tool in tools:
-        # Register the tool as a callable in the function manager.
+        # Register the tool as a callable in the function manager. A failure
+        # is logged and skipped so one broken tool cannot abort registration
+        # of the remaining tools on the connection.
         func_name = tool.name
         tool_buffer_name = _tool_buffer_name(name, func_name)
-        wrapper = _make_mcp_tool_callable(mcp_client, name, func_name, tool)
+        try:
+            wrapper = _make_mcp_tool_callable(mcp_client, name, func_name, tool)
+        except Exception as e:
+            _logger.error(f"[MCPClient] failed to build callable for tool '{func_name}': {e}")
+            continue
         create_result = await mcp_client.create_function(
             tool_buffer_name,
             wrapper,
@@ -339,9 +421,14 @@ async def _close_mcp_client(
 ) -> None:
     """Close the given MCP connection gracefully.
 
-    Reads the status buffer to enumerate all registered tools, resources, and
-    prompts, then removes their system buffers before exiting the connection.
+    Pops the connection context from the registry, reads the status buffer to
+    enumerate all registered tools, resources, and prompts, then removes their
+    system buffers before exiting the connection.
     """
+    # Pop the connection context from the registry; it is gone regardless of
+    # what happens during teardown below.
+    ctx = mcp_client._connections.pop(name, None)
+
     # Locate the status buffer for this connection.
     status_name = _status_buffer_name(name)
     status_buffer = mcp_client.get_buffer(status_name)
@@ -349,10 +436,8 @@ async def _close_mcp_client(
     # If no status buffer exists, proceed directly to closing the connection.
     if status_buffer is None:
         # Exit the client context; ignore any exception during teardown.
-        try:
-            await ctx.client.__aexit__(None, None, None)
-        except Exception:
-            pass
+        if ctx is not None:
+            await _exit_connection_context(ctx)
         return
 
     # Parse the status buffer as JSON to read the registered function names.
@@ -360,10 +445,8 @@ async def _close_mcp_client(
         status = json.loads(status_buffer.get_text() or "{}")
     except json.JSONDecodeError:
         # Exit the client context; ignore any exception during teardown.
-        try:
-            await ctx.client.__aexit__(None, None, None)
-        except Exception:
-            pass
+        if ctx is not None:
+            await _exit_connection_context(ctx)
         return
 
     # Drop each tool buffer at mcp:<name>:tools/<tool_name>.
@@ -416,13 +499,8 @@ async def _close_mcp_client(
         _logger.error(f"[MCPClient] failed to update status buffer to closed '{status_name}': {status_update_result.get('error')}")
 
     # Exit the client context; ignore any exception during teardown.
-    try:
-        await ctx.client.__aexit__(None, None, None)
-    except Exception:
-        pass
-
-    # Remove the connection context from the registry.
-    del mcp_client._connections[name]
+    if ctx is not None:
+        await _exit_connection_context(ctx)
 
 
 def _make_mcp_tool_callable(
@@ -443,11 +521,15 @@ def _make_mcp_tool_callable(
         if ctx is None:
             raise RuntimeError(f"MCP connection '{name}' is not active")
 
+        # Map sanitized keyword-argument names back to the tool's original
+        # parameter names before forwarding to the server.
+        tool_kwargs = {tool_param_map.get(k, k): v for k, v in kwargs.items()}
+
         # Call the tool on the server; on session termination, mark the
         # connection as disconnected and inactive so the agent can observe
         # and reconnect, then re-raise with instructions.
         try:
-            result = await ctx.client.call_tool(tool_name, kwargs)
+            result = await ctx.client.call_tool(tool_name, tool_kwargs)
         except Exception as e:
             _logger.error(f"[MCP] call_tool '{tool_name}' failed in session '{name}': {e}")
             await _on_session_terminated(mcp_client, name)
@@ -478,14 +560,26 @@ def _make_mcp_tool_callable(
         f"The tool's parameter signature is described in the buffer: {tool_buffer_name}"
     )
 
-    # Build the wrapper signature from the tool's input schema.
+    # Build the wrapper signature from the tool's input schema. Parameter
+    # names are sanitized to valid Python identifiers; the mapping is applied
+    # in reverse at call time to recover the tool's original names.
     params = []
     for pname, pinfo in tool.input_schema.get("properties", {}).items():
         default = pinfo.get("default")
         params.append(
-            inspect.Parameter(pname, inspect.Parameter.KEYWORD_ONLY, default=default)
+            inspect.Parameter(
+                _sanitize_param_name(pname),
+                inspect.Parameter.KEYWORD_ONLY,
+                default=default,
+            )
         )
     wrapper.__signature__ = inspect.Signature(params)
+
+    # Map sanitized wrapper parameter names back to the tool's original names.
+    tool_param_map = {
+        _sanitize_param_name(pname): pname
+        for pname in tool.input_schema.get("properties", {})
+    }
 
     # ------------------------------------------------------------------------ #
     # TODO (future): wire __annotations__ for type-safe signature introspection   #
@@ -560,6 +654,23 @@ async def _before_update_config(
         if not isinstance(url, str) or not url.strip():
             return "config must contain a non-empty 'url' string"
 
+    # Validate headers: must be an object with string keys and string values,
+    # and only meaningful in url mode.
+    if "headers" in config:
+        headers = config.get("headers")
+
+        # Reject when headers is absent or not a JSON object.
+        if not isinstance(headers, dict):
+            return "config 'headers' must be an object with string keys and values"
+
+        # Reject when any key or value is not a string.
+        if not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
+            return "config 'headers' must be an object with string keys and values"
+
+        # Headers only apply to HTTP transports; reject them in command mode.
+        if not has_url:
+            return "config 'headers' is only valid with 'url'"
+
     # Validate command mode: command must be a non-empty string, args must be a list of strings.
     if has_command:
         command = config.get("command", "")
@@ -596,7 +707,7 @@ async def _after_update_config(
     """Called after a config buffer is updated or first created.
 
     When the active flag is true, opens the connection.
-    When the URL or command changes, closes and reopens the connection.
+    When the URL, command, or headers change, closes and reopens the connection.
     When the active flag becomes false, closes the connection.
     old_buffer is None on first creation.
     """
@@ -618,16 +729,19 @@ async def _after_update_config(
     config_name = new_buffer.name
     connection_name = config_name.removeprefix(_MCP_CLIENT_SCOPE).removesuffix(":config")
 
-    # Read the active flag, URL, and command from both configs.
+    # Read the active flag, URL, command, and headers from both configs.
     old_active = old_config.get("active", False)
     new_active = new_config.get("active", False)
     old_url = old_config.get("url")
     new_url = new_config.get("url")
     old_command = old_config.get("command")
     new_command = new_config.get("command")
+    old_headers = old_config.get("headers")
+    new_headers = new_config.get("headers")
 
-    # Detect a transport change: URL vs command or their values changed.
-    transport_changed = (old_url != new_url) or (old_command != new_command)
+    # Detect a transport change: URL vs command, their values, or the
+    # configured headers changed.
+    transport_changed = (old_url != new_url) or (old_command != new_command) or (old_headers != new_headers)
 
     # If the connection is not active and the new state is also not active, do nothing.
     if not new_active and not old_active:
@@ -640,16 +754,21 @@ async def _after_update_config(
             await _close_mcp_client(mcp_client, connection_name)
         return None
 
-    # If the connection is now active, open a new connection.
+    # If the connection is now active, open a new connection when needed.
     if new_active:
-        # If a transport change occurred, close any existing connection first.
-        if transport_changed:
+        if transport_changed or not old_active:
+            # A transport change occurred, or this is a fresh activation (which
+            # may follow a session termination that left a dead context behind) —
+            # close any existing connection first, then open a new one.
             existing_ctx = mcp_client._connections.get(connection_name)
             if existing_ctx is not None:
                 await _close_mcp_client(mcp_client, connection_name)
 
-        # Open a new connection with the updated config.
-        await _open_mcp_client(mcp_client, connection_name, new_config)
+            # Open a new connection with the updated config.
+            await _open_mcp_client(mcp_client, connection_name, new_config)
+
+        # else: already active and nothing changed — keep the existing connection
+        # so a rewritten config does not leak the previous connection context.
 
     return None
 
