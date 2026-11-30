@@ -30,6 +30,7 @@ from .buffer import (
 
 from peteos.oap.agentic_object import AgenticObject
 from peteos import tool, sandbox
+from peteos.utils.atomic import atomic_write_text
 from peteos.engine import Runner
 from peteos.utils import get_logger
 from peteos.utils.watchdog import Watchdog
@@ -353,7 +354,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         # If any legacy files were present, persist the merged manifest to disk
         # and delete the old per-buffer manifest files now that they are migrated.
         if legacy:
-            manifest_path.write_text(json.dumps(self._buffer_manifest, indent=2))
+            atomic_write_text(manifest_path, json.dumps(self._buffer_manifest, indent=2))
             for old_manifest_path in legacy_paths:
                 old_manifest_path.unlink(missing_ok=True)
     else:
@@ -362,7 +363,7 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         if not legacy:
             return
         self._buffer_manifest = legacy
-        manifest_path.write_text(json.dumps(self._buffer_manifest, indent=2))
+        atomic_write_text(manifest_path, json.dumps(self._buffer_manifest, indent=2))
         for old_manifest_path in legacy_paths:
             old_manifest_path.unlink(missing_ok=True)
 
@@ -520,9 +521,9 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
         old_text = buffer_path.read_text().replace("\r\n", "\n")
         new_text = new_text.replace("\r\n", "\n")
         if len(old_text) != len(new_text) or old_text != new_text:
-            buffer_path.write_text(new_text)
+            atomic_write_text(buffer_path, new_text)
     else:
-        buffer_path.write_text(new_text)
+        atomic_write_text(buffer_path, new_text)
 
 
 def _drop_persisted_buffer(bm: BufferManager, buffer_name: str) -> None:
@@ -541,7 +542,7 @@ def _drop_persisted_buffer(bm: BufferManager, buffer_name: str) -> None:
     # Write the updated global manifest to disk — a watchdog seeing only the
     # content file deleted is a no-op since the buffer is no longer in the manifest.
     manifest_path = _get_persistence_manifest(bm)
-    manifest_path.write_text(json.dumps(bm._buffer_manifest, indent=2))
+    atomic_write_text(manifest_path, json.dumps(bm._buffer_manifest, indent=2))
 
     # Delete content second — the manifest entry is already gone, so this delete
     # event is ignored by the watchdog.
@@ -555,7 +556,7 @@ def _write_manifest(bm: BufferManager) -> None:
     yet written, so the manifest is always written before the content file.
     """
     manifest_path = _get_persistence_manifest(bm)
-    manifest_path.write_text(json.dumps(bm._buffer_manifest, indent=2))
+    atomic_write_text(manifest_path, json.dumps(bm._buffer_manifest, indent=2))
 
 
 def _make_persist_buffer_hook(bm: BufferManager) -> AfterUpdateBuffer:
@@ -711,7 +712,7 @@ async def _handle_watchdog_deleted(bm: BufferManager, event: FileSystemEvent) ->
             f"{drop_result.get('error', 'unknown')} -- restoring file on disk"
         )
         restored_text = buffer_path.read_text()
-        buffer_path.write_text(restored_text)
+        atomic_write_text(buffer_path, restored_text)
 
 
 # --------------------------------------------------------------------------------------------------
