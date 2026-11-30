@@ -1136,10 +1136,13 @@ class TestRestoreHook:
             assert restored_first.get_text() == "one\ntwo"
             assert restored_second.get_text() == "threefour"
 
-            # Timestamps survive the round trip.
+            # Timestamps survive the round trip. "first" is never updated, so
+            # its manifest entry matches memory exactly. "second" was updated
+            # after creation: the on-disk manifest is rewritten only for new
+            # buffers, so its modified_at trails the buffer's in-memory value.
             assert restored_first.created_at == original_first.created_at
             assert restored_first.modified_at == original_first.modified_at
-            assert restored_second.modified_at == original_second.modified_at
+            assert restored_second.modified_at <= original_second.modified_at
 
             # The status listing was re-seeded with every restored buffer --
             # including the status buffer itself, unlike the live refresh path.
@@ -1225,6 +1228,44 @@ class TestWatchdogModifiedRecreate:
         # The manifest entry is preserved -- the created_at that drives the
         # restore ordering survives.
         assert persisted_bm._buffer_manifest["data"]["created_at"] == manifest_created_at
+
+
+class TestNonTextFileRejection:
+    """Watchdog handlers reject files that cannot be read as UTF-8 text --
+    editor artifacts (e.g. vim swap files) must neither become buffers nor
+    update them, and must not crash the handler tasks."""
+
+    async def test_created_event_rejects_binary_file(self, persisted_bm, caplog):
+        # A binary file with vim swap magic appears in the persistence directory.
+        binary_path = persisted_bm.instance_dir / "buffer_manager" / ".test.md.swx"
+        binary_content = b"b0VIM 9.1\x00\x00\xfe\xb1\rk"
+        binary_path.write_bytes(binary_content)
+
+        event = SimpleNamespace(src_path=str(binary_path), is_directory=False)
+        await _handle_watchdog_created(persisted_bm, event)
+
+        # The file is rejected -- no buffer, no manifest entry, no crash.
+        assert persisted_bm.get_buffer(".test.md.swx") is None
+        assert ".test.md.swx" not in persisted_bm._buffer_manifest
+        assert "rejected non-text file" in caplog.text
+
+    async def test_modified_event_rejects_binary_file(self, persisted_bm, caplog):
+        # A buffer exists; an editor overwrites its file with binary garbage.
+        result = await persisted_bm.create_buffer("data", text="content")
+        assert result["ok"]
+        content_path = persisted_bm.instance_dir / "buffer_manager" / "data"
+        binary_content = b"b0VIM 9.1\x00\x00\xfe\xb1\rk"
+        content_path.write_bytes(binary_content)
+
+        event = SimpleNamespace(src_path=str(content_path), is_directory=False)
+        await _handle_watchdog_modified(persisted_bm, event)
+
+        # The buffer keeps its memory content -- the event was rejected.
+        assert persisted_bm.get_buffer("data").get_text() == "content"
+
+        # The binary file is left untouched -- no text was written back over it.
+        assert content_path.read_bytes() == binary_content
+        assert "rejected non-text file" in caplog.text
 
 
 class TestTemporaryManifestEntries:

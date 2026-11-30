@@ -258,6 +258,19 @@ def _buffer_timestamps_from_disk(buffer_path: Path) -> dict[str, float]:
     }
 
 
+def _read_buffer_file_text(buffer_path: Path) -> str | None:
+    """Read a file as UTF-8 text, returning None when it cannot be read as text.
+
+    Editors leave binary artifacts (e.g. vim swap files) inside the watched
+    persistence directory; such files are rejected as buffers.
+    """
+    # Read the file as UTF-8 -- a decode failure marks a non-text file.
+    try:
+        return buffer_path.read_text()
+    except UnicodeDecodeError:
+        return None
+
+
 # --------------------------------------------------------------------------------------------------
 # Buffer persistence
 # --------------------------------------------------------------------------------------------------
@@ -632,6 +645,8 @@ async def _sync_file_to_buffer(bm: BufferManager, buffer_path: Path) -> None:
     Skips when the buffer already exists in memory or a manifest entry exists
     for it. Tolerates a file that vanished between the event and this read --
     an in-flight artifact of an atomic write has nothing left to buffer.
+    Rejects files that cannot be read as text -- editor artifacts such as vim
+    swap files must not become buffers.
     """
     # Extract the buffer name from the file path -- the file name is the buffer name.
     buffer_name = _buffer_name_from_event_path(str(buffer_path), _get_persistence_dir(bm))
@@ -651,12 +666,19 @@ async def _sync_file_to_buffer(bm: BufferManager, buffer_path: Path) -> None:
     # A file that vanished between the event and this read was an in-flight
     # artifact of an atomic write -- there is nothing left to buffer.
     try:
-        file_text = buffer_path.read_text()
+        file_text = _read_buffer_file_text(buffer_path)
         metadata = _buffer_timestamps_from_disk(buffer_path)
     except FileNotFoundError:
         _logger.warning(
             f"[_handle_watchdog_created] file vanished before it could be buffered: {buffer_path}"
         )
+        return
+
+    # Reject files that cannot be read as UTF-8 text -- editors leave binary
+    # artifacts (e.g. vim swap files) in the persistence directory; these must
+    # not become buffers.
+    if file_text is None:
+        _logger.warning(f"[_handle_watchdog_created] rejected non-text file: {buffer_path}")
         return
 
     # Create the buffer in memory, passing the disk timestamps through.
@@ -704,7 +726,13 @@ async def _handle_watchdog_modified(bm: BufferManager, event: FileSystemEvent) -
 
     # Read the new content from the disk file -- this is what the buffer will be
     # updated to.
-    disk_text = buffer_path.read_text()
+    disk_text = _read_buffer_file_text(buffer_path)
+
+    # Reject files that cannot be read as UTF-8 text -- an editor artifact such
+    # as a vim swap file must not update the buffer; memory keeps its state.
+    if disk_text is None:
+        _logger.warning(f"[_handle_watchdog_modified] rejected non-text file: {buffer_path}")
+        return
 
     # Get the current buffer text from memory -- this is the original state that
     # the patch will be applied to.
