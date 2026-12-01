@@ -1081,7 +1081,7 @@ def _embed_via_api(
     Returns {"ok": True, "vector": [...]} on success.
     Returns {"ok": False, "error": ...} on failure.
     """
-    # POST to the embedding endpoint and parse the JSON response.
+    # POST to the embedding endpoint -- connection failures surface directly.
     try:
         response = requests.post(
             url,
@@ -1089,9 +1089,19 @@ def _embed_via_api(
             headers={"Content-Type": "application/json"},
             timeout=_RAGER_EMBED_TIMEOUT,
         )
-        result = response.json()
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+    # Non-2xx responses carry the server's own error message -- surface it
+    # with the status instead of failing on the body later.
+    if not 200 <= response.status_code < 300:
+        return {"ok": False, "error": f"embedding API returned {response.status_code}: {response.text[:200]}"}
+
+    # Parse the JSON body -- include the body when it is not valid JSON.
+    try:
+        result = response.json()
+    except Exception as e:
+        return {"ok": False, "error": f"embedding API returned invalid JSON: {e} -- body: {response.text[:200]}"}
 
     # Extract the embedding from the nested response path data[0].embedding.
     data = result.get("data")

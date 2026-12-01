@@ -10,7 +10,67 @@ import pytest
 sys.path.insert(0, "/home/frygge/projects/AIOS/peteos-kit")
 sys.path.insert(0, "/home/frygge/projects/AIOS/private/petekit/src/peteos/peteos")
 
-from petekit.productivity.rager import RAGer
+from petekit.productivity.rager import RAGer, _embed_via_api
+
+
+class FakeResponse:
+    """Minimal stand-in for requests.Response with status, text, and a JSON body."""
+
+    def __init__(self, status_code: int, body: str, json_body: dict | None = None):
+        self.status_code = status_code
+        self.text = body
+        self._json_body = json_body
+
+    def json(self) -> dict:
+        if self._json_body is None:
+            raise json.JSONDecodeError("Expecting value", self.text, 0)
+        return self._json_body
+
+
+class TestEmbedViaApiErrorSurfacing:
+    """_embed_via_api surfaces the server's own error message -- a non-2xx
+    response or an undecodable body must not degrade into an unreadable
+    JSON decoding error."""
+
+    def test_500_body_is_surfaced(self, monkeypatch):
+        monkeypatch.setattr(
+            "petekit.productivity.rager.requests.post",
+            lambda *a, **k: FakeResponse(500, "model 'nope' does not exist"),
+        )
+        result = _embed_via_api("http://x/embed", "nope", "text")
+        assert not result["ok"]
+        assert "embedding API returned 500" in result["error"]
+        assert "model 'nope' does not exist" in result["error"]
+
+    def test_202_with_embedding_accepted(self, monkeypatch):
+        monkeypatch.setattr(
+            "petekit.productivity.rager.requests.post",
+            lambda *a, **k: FakeResponse(202, '{"data": [{"embedding": [0.1, 0.2]}]}', json_body={"data": [{"embedding": [0.1, 0.2]}]}),
+        )
+        result = _embed_via_api("http://x/embed", "m", "text")
+        assert result["ok"] is True
+        assert result["vector"] == [0.1, 0.2]
+
+    def test_200_invalid_json_body_surfaced(self, monkeypatch):
+        monkeypatch.setattr(
+            "petekit.productivity.rager.requests.post",
+            lambda *a, **k: FakeResponse(200, "<html>oops</html>"),
+        )
+        result = _embed_via_api("http://x/embed", "m", "text")
+        assert not result["ok"]
+        assert "invalid JSON" in result["error"]
+        assert "<html>oops</html>" in result["error"]
+
+    def test_500_non_2xx_checked_before_parsing(self, monkeypatch):
+        # A 500 with a JSON body must surface the status error, not a
+        # "no 'data' array" complaint about the error body.
+        monkeypatch.setattr(
+            "petekit.productivity.rager.requests.post",
+            lambda *a, **k: FakeResponse(500, '{"error": "config mishap"}', json_body={"error": "config mishap"}),
+        )
+        result = _embed_via_api("http://x/embed", "m", "text")
+        assert not result["ok"]
+        assert "embedding API returned 500" in result["error"]
 
 DOC_BUFFER = "doc:rager"
 
