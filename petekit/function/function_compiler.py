@@ -71,6 +71,15 @@ references block the drop until they are released.
   rejected at the `before_update` hook.
 - Signature changes are accepted only when they are backward-compatible
   (no required parameter removed, no parameter kind narrowed).
+- Calls on `self` of async methods must be awaited — declare the function
+  `async def` and use `await self.<method>(...)`. A bare call would create a
+  coroutine that is silently discarded and never executed.
+- Checks are configured on the `[python]` option buffer under `checks` — each
+  check maps to `"off"`, `"warning"`, or `"error"`:
+  `{"checks": {"unawaited_async_calls": "error", "recursion": "warning",
+  "nested_functions": "off"}}`. Unlisted checks run at their default mode:
+  `unawaited_async_calls` defaults to `"error"`, `recursion` and
+  `nested_functions` to `"warning"`.
 """
 
 
@@ -97,6 +106,160 @@ def _get_code_config(buffer: Buffer) -> dict[str, Any] | str:
         return f"[FunctionCompiler] buffer '{buffer.name}' has invalid JSON: {e}"
 
     return config
+
+
+def _check_unawaited_async_calls(compiler: "FunctionCompiler", tree: ast.AST) -> list[str]:
+    """Detect bare statement calls on self that resolve to async functions.
+
+    A bare statement call like 'self.create_buffer(...)' creates a coroutine
+    that is silently discarded -- it never executes unless the statement awaits
+    it, which a sync function body cannot. Returns one message per offending
+    call; empty when no bare async call exists.
+    """
+    # Collect one message per bare self.<async>(...) call in the body.
+    findings: list[str] = []
+
+    # Walk every expression statement in the function body.
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+            continue
+
+        # Match the call shape 'self.<name>(...)' -- the owner is bound as self.
+        func = node.value.func
+        if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self"):
+            continue
+
+        # Resolve the attribute statically -- descriptors and properties are not invoked.
+        attr = inspect.getattr_static(compiler, func.attr, None)
+
+        # Flag only calls that resolve to an async function -- sync calls are
+        # valid fire-and-forget statements, unknown names are not ours to judge.
+        if attr is not None and inspect.iscoroutinefunction(attr):
+            findings.append(
+                f"line {node.lineno}: 'self.{func.attr}(...)' calls an async function without 'await' -- "
+                f"the coroutine is discarded and never executed. "
+                f"Declare the function 'async def' and use 'await self.{func.attr}(...)'."
+            )
+
+    return findings
+
+
+def _check_recursion(compiler: "FunctionCompiler", tree: ast.AST) -> list[str]:
+    """Detect calls to the function's own name -- recursion.
+
+    A recursive compiled function risks unbounded runtime and stack
+    exhaustion on the event loop thread. Returns one message per self-call.
+    """
+    # The function's own name comes from the single top-level definition.
+    top = tree.body[0] if isinstance(tree, ast.Module) and tree.body else None
+    if not isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return []
+    func_name = top.name
+
+    # Collect one message per call that targets the function's own name.
+    findings: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == func_name:
+            findings.append(
+                f"line {node.lineno}: '{func_name}(...)' calls itself -- recursion in a "
+                f"compiled function risks unbounded runtime and stack exhaustion."
+            )
+    return findings
+
+
+def _check_nested_functions(compiler: "FunctionCompiler", tree: ast.AST) -> list[str]:
+    """Detect nested function definitions inside the compiled function.
+
+    Nested def/async def hide logic in closures; each compiled function is a
+    single compilation unit. Returns one message per nested definition.
+    """
+    # The top-level definition itself is the single allowed one -- only
+    # definitions below it are nested.
+    top = tree.body[0] if isinstance(tree, ast.Module) and tree.body else None
+    if not isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return []
+
+    # Collect one message per nested def/async def below the top level.
+    findings: list[str] = []
+    for node in ast.walk(tree):
+        if node is top:
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            findings.append(
+                f"line {node.lineno}: nested function '{node.name}' -- nested definitions "
+                f"hide logic in closures; extract it to its own compiled function."
+            )
+    return findings
+
+
+# The configurable code checks: name -> (default mode, checker). The mode is
+# one of "off", "warning", "error" and can be overridden per function through
+# the [python] option buffer config under the "checks" key.
+_CODE_CHECKS: dict[str, tuple[str, Callable[[FunctionCompiler, ast.AST], list[str]]]] = {
+    "unawaited_async_calls": ("error", _check_unawaited_async_calls),
+    "recursion": ("warning", _check_recursion),
+    "nested_functions": ("warning", _check_nested_functions),
+}
+
+
+def _run_code_checks(compiler: "FunctionCompiler", source: str, config: dict[str, Any]) -> dict[str, list[str]]:
+    """Run the configurable code checks against the source.
+
+    Each check's mode comes from the config's 'checks' mapping -- "off" skips
+    the check, "warning" routes its findings to warnings, "error" routes them
+    to errors. A check not listed runs at its built-in default mode. Invalid
+    check configurations are themselves reported as errors, so a typo cannot
+    silently disable a check. Returns a dict with "warnings" and "errors".
+    """
+    # Parse the source -- the checks operate on the AST. Callers validate
+    # structure first, so a parse failure here is reported as an error.
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as e:
+        return {"warnings": [], "errors": [f"source does not parse: line {e.lineno}: {e.msg}"]}
+
+    # Read the checks mapping from the config; a missing mapping means defaults.
+    checks_config = config.get("checks", {}) if isinstance(config, dict) else {}
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    # Validate the checks configuration itself -- unknown names and modes must
+    # not silently change what is checked.
+    if not isinstance(checks_config, dict):
+        errors.append("config 'checks' must be an object mapping check names to 'off', 'warning', or 'error'.")
+        checks_config = {}
+    for name, mode in checks_config.items():
+        if name not in _CODE_CHECKS:
+            known = ", ".join(sorted(_CODE_CHECKS))
+            errors.append(f"config 'checks' names unknown check '{name}' -- known checks: {known}.")
+        if mode not in ("off", "warning", "error"):
+            errors.append(f"config 'checks' has invalid mode '{mode}' for check '{name}' -- use 'off', 'warning', or 'error'.")
+
+    # Run each registered check and route its findings by configured mode.
+    for name, (default_mode, check) in _CODE_CHECKS.items():
+        mode = checks_config.get(name, default_mode)
+        if mode not in ("warning", "error"):
+            continue  # "off" or an invalid mode already reported above
+        findings = check(compiler, tree)
+        (errors if mode == "error" else warnings).extend(findings)
+
+    return {"warnings": warnings, "errors": errors}
+
+
+def _format_code_check_result(checks: dict[str, list[str]]) -> str:
+    """Format check results so the agent can tell errors from warnings.
+
+    Errors reject the mutation; warnings ride along as context until the
+    infrastructure exists to surface them on their own.
+    """
+    # Build the rejection message with labeled sections.
+    parts: list[str] = []
+    if checks["errors"]:
+        parts.append("rejected with errors:\n" + "\n".join(f"- {e}" for e in checks["errors"]))
+    if checks["warnings"]:
+        parts.append("warnings:\n" + "\n".join(f"- {w}" for w in checks["warnings"]))
+    return "\n".join(parts)
 
 
 def _validate_and_trial_compile(
@@ -286,6 +449,12 @@ def _make_on_update_code(compiler: "FunctionCompiler", func_name: str) -> Before
         if compiled_name != func_name:
             return f"Function name must be '{func_name}', found '{compiled_name}'"
 
+        # Run the configurable code checks -- errors reject the update. The
+        # system:code: path has no option buffer, so defaults apply.
+        checks = _run_code_checks(compiler, new_text, {})
+        if checks["errors"]:
+            return _format_code_check_result(checks)
+
         return None  # validation passed -- allow the buffer update
 
     return on_update_code
@@ -400,6 +569,12 @@ async def _before_create_code_option(
     if compiler.has_function(func_name):
         return f"[_before_update_code_option] function '{func_name}' already exists"
 
+    # Run the configurable code checks -- errors reject the create, warnings
+    # are held back until the result-surfacing infrastructure exists.
+    checks = _run_code_checks(compiler, source, config)
+    if checks["errors"]:
+        return _format_code_check_result(checks)
+
     # Persist the function name in the buffer config so it survives restarts.
     config["function_name"] = func_name
     new_buffer.set_text(json.dumps(config, indent=2) + "\n")
@@ -447,6 +622,12 @@ async def _before_update_code_option(
     old_func_name = old_config.get("function_name")
     if old_func_name is not None and old_func_name != func_name:
         return f"[_before_update_code_option] renaming functions is not allowed ('{old_func_name}' -> '{func_name}')"
+
+    # Run the configurable code checks -- errors reject the update, warnings
+    # are held back until the result-surfacing infrastructure exists.
+    checks = _run_code_checks(compiler, source, config)
+    if checks["errors"]:
+        return _format_code_check_result(checks)
 
     # Persist the function name in the buffer config so it survives restarts.
     config["function_name"] = func_name
@@ -558,6 +739,12 @@ async def _before_update_code(
     compatible_error = _check_signatures_compatible(old_sig, new_sig)
     if compatible_error is not None:
         return f"[_before_update_code] function '{func_name}' signature incompatible: {compatible_error}"
+
+    # Run the configurable code checks -- errors reject the update, warnings
+    # are held back until the result-surfacing infrastructure exists.
+    checks = _run_code_checks(compiler, new_source, config)
+    if checks["errors"]:
+        return _format_code_check_result(checks)
 
 
 async def _after_update_code(
@@ -755,6 +942,17 @@ async def _on_create_code(
     source: str = args.get("text", "")
     if not source.strip():
         return "source buffer is empty"
+
+    # Validate structure and run the configurable checks -- errors reject the
+    # create before anything is committed to the sandbox. The system:code:
+    # path has no option buffer, so the checks run at their default modes.
+    try:
+        _func_name, _ = _validate_and_trial_compile(compiler, source)
+    except ValueError as e:
+        return str(e)
+    checks = _run_code_checks(compiler, source, {})
+    if checks["errors"]:
+        return _format_code_check_result(checks)
 
     # Validate and compile -- raises on any error.
     try:

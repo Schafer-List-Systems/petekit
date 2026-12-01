@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import pytest
 import sys
 
@@ -17,6 +18,166 @@ from petekit.function import FunctionCompiler
 async def fc():
     """FunctionCompiler test instance."""
     return FunctionCompiler()
+
+
+class TestUnawaitedAsyncCallCheck:
+    """The compiler rejects functions that call async owner methods bare --
+    the coroutine would be silently discarded and the agent would never notice."""
+
+    async def test_bare_async_call_rejected(self, fc):
+        result = await fc.create_buffer(
+            "system:code:broken",
+            text="def broken(self):\n    self.create_buffer('notes', text='hi')\n    return 'done'\n",
+        )
+        assert not result["ok"]
+        assert "without 'await'" in result["error"]
+        assert "self.create_buffer" in result["error"]
+
+    async def test_rejection_names_line_number(self, fc):
+        result = await fc.create_buffer(
+            "system:code:broken",
+            text="def broken(self):\n    pass\n    self.read_buffer('notes')\n",
+        )
+        assert not result["ok"]
+        assert "line 3" in result["error"]
+
+    async def test_awaited_call_accepted(self, fc):
+        result = await fc.create_buffer(
+            "system:code:works",
+            text="async def works(self):\n    await self.create_buffer('notes', text='hi')\n    return 'done'\n",
+        )
+        assert result["ok"] is True
+        assert fc.has_function("works")
+
+    async def test_sync_bare_call_accepted(self, fc):
+        # A bare call of a sync method is a valid fire-and-forget statement.
+        result = await fc.create_buffer(
+            "system:code:syncok",
+            text="def syncok(self):\n    self.list_buffers()\n    return 'done'\n",
+        )
+        assert result["ok"] is True
+        assert fc.has_function("syncok")
+
+    async def test_scheduled_task_accepted(self, fc):
+        # The coroutine is consumed as an argument -- create_task scheduling is
+        # a legitimate fire-and-forget pattern.
+        result = await fc.create_buffer(
+            "system:code:schedule",
+            text=(
+                "def schedule(self):\n"
+                "    import asyncio\n"
+                "    asyncio.create_task(self.log('function_compiler', 'info', 'hi'))\n"
+                "    return 'done'\n"
+            ),
+        )
+        assert result["ok"] is True
+        assert fc.has_function("schedule")
+
+    async def test_unknown_method_not_flagged(self, fc):
+        # Names that do not resolve to an async owner method are not ours to judge.
+        result = await fc.create_buffer(
+            "system:code:unknown",
+            text="def unknown(self):\n    self.no_such_method()\n    return 'done'\n",
+        )
+        assert result["ok"] is True
+
+
+class TestCodeCheckConfiguration:
+    """The [python] option buffer config enables/disables checks and sets
+    their mode: "off" skips the check, "warning" tolerates the finding,
+    "error" rejects the mutation."""
+
+    async def test_config_off_disables_check(self, fc):
+        await fc.create_buffer("mod.py", text="def broken(self):\n    self.create_buffer('notes')\n    return 'done'\n")
+        result = await fc.create_buffer("mod.py[python]", text=json.dumps({"checks": {"unawaited_async_calls": "off"}}))
+        assert result["ok"] is True
+        assert fc.has_function("broken")
+
+    async def test_config_warning_mode_accepts(self, fc):
+        # Warnings are held back until the surfacing infrastructure exists --
+        # the mutation goes through.
+        await fc.create_buffer("mod.py", text="def broken(self):\n    self.create_buffer('notes')\n    return 'done'\n")
+        result = await fc.create_buffer("mod.py[python]", text=json.dumps({"checks": {"unawaited_async_calls": "warning"}}))
+        assert result["ok"] is True
+        assert fc.has_function("broken")
+
+    async def test_config_error_mode_rejects(self, fc):
+        await fc.create_buffer("mod.py", text="def broken(self):\n    self.create_buffer('notes')\n    return 'done'\n")
+        result = await fc.create_buffer("mod.py[python]", text=json.dumps({"checks": {"unawaited_async_calls": "error"}}))
+        assert not result["ok"]
+        assert "rejected with errors" in result["error"]
+        assert "line 2" in result["error"]
+
+    async def test_invalid_mode_rejected(self, fc):
+        # A mode typo must not silently disable a check -- it is an error.
+        await fc.create_buffer("mod.py", text="def f(self):\n    return 1\n")
+        result = await fc.create_buffer("mod.py[python]", text=json.dumps({"checks": {"unawaited_async_calls": "warn"}}))
+        assert not result["ok"]
+        assert "invalid mode 'warn'" in result["error"]
+
+    async def test_unknown_check_name_rejected(self, fc):
+        await fc.create_buffer("mod.py", text="def f(self):\n    return 1\n")
+        result = await fc.create_buffer("mod.py[python]", text=json.dumps({"checks": {"no_such_check": "error"}}))
+        assert not result["ok"]
+        assert "unknown check 'no_such_check'" in result["error"]
+
+    async def test_default_mode_applies_when_unlisted(self, fc):
+        # A config without the check entry leaves the built-in default: error.
+        await fc.create_buffer("mod.py", text="def broken(self):\n    self.create_buffer('notes')\n    return 'done'\n")
+        result = await fc.create_buffer("mod.py[python]", text="{}")
+        assert not result["ok"]
+        assert "rejected with errors" in result["error"]
+
+
+class TestRecursionAndNestedFunctionChecks:
+    """Recursion and nested function definitions are flagged as findings --
+    default mode "warning" (the create goes through), "error" rejects."""
+
+    async def test_recursion_warning_by_default(self, fc):
+        # Default mode "warning": the create goes through, the finding is held back.
+        result = await fc.create_buffer(
+            "system:code:recur",
+            text="def recur(self):\n    recur()\n    return 'done'\n",
+        )
+        assert result["ok"] is True
+        assert fc.has_function("recur")
+
+    async def test_recursion_error_mode_rejects(self, fc):
+        await fc.create_buffer(
+            "mod.py",
+            text="def countdown(self, n):\n    countdown(n - 1)\n    return 'done'\n",
+        )
+        result = await fc.create_buffer("mod.py[python]", text=json.dumps({"checks": {"recursion": "error"}}))
+        assert not result["ok"]
+        assert "line 2" in result["error"]
+        assert "countdown" in result["error"]
+
+    async def test_recursion_in_await_also_flagged(self, fc):
+        # The self-call hides behind an await -- still a self-call.
+        await fc.create_buffer(
+            "mod.py",
+            text="async def walk(self, n):\n    await walk(n - 1)\n",
+        )
+        result = await fc.create_buffer("mod.py[python]", text=json.dumps({"checks": {"recursion": "error"}}))
+        assert not result["ok"]
+
+    async def test_nested_function_error_mode_rejects(self, fc):
+        await fc.create_buffer(
+            "mod.py",
+            text="def outer(self):\n    def inner():\n        return 1\n    return inner()\n",
+        )
+        result = await fc.create_buffer("mod.py[python]", text=json.dumps({"checks": {"nested_functions": "error"}}))
+        assert not result["ok"]
+        assert "'inner'" in result["error"]
+        assert "line 2" in result["error"]
+
+    async def test_nested_function_warning_by_default(self, fc):
+        result = await fc.create_buffer(
+            "system:code:outer",
+            text="def outer(self):\n    def inner():\n        return 1\n    return inner()\n",
+        )
+        assert result["ok"] is True
+        assert fc.has_function("outer")
 
 
 class TestFunctionCompilerBasic:
