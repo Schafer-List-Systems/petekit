@@ -138,6 +138,17 @@ def validate_and_prepare_action_config(
     if action_config is not None and not isinstance(action_config, dict):
         return f"[{action}] action_config must be a dictionary -- got {type(action_config).__name__}"
 
+    # Inject the persistent thread ID at the action level for log routing --
+    # the action may fire from a background thread where the executing thread
+    # cannot be resolved. Silently skipped when no session is running: the log
+    # then falls back to the executing thread. (!notify injects its own above.)
+    if "persistent_thread_id" not in config:
+        current_thread_id = option_buffer_manager.get_current_thread_id()
+        if current_thread_id is not None:
+            config["persistent_thread_id"] = current_thread_id
+            patched_text = json.dumps(buffer_config, indent=2) + "\n"
+            config_buffer.set_text(patched_text)
+
     return None
 
 
@@ -187,6 +198,31 @@ async def _do_notify(
     return None
 
 
+def _error_of(result: Any) -> str:
+    """Extract the error message from a tool result dict, or a fallback."""
+    return result.get("error", "unknown error") if isinstance(result, dict) else "unknown error"
+
+
+async def _log_agent_error(
+    option_buffer_manager: OptionBufferManager,
+    message: str,
+    thread: str | None = None,
+) -> None:
+    """Route an agent-caused error to the manager's Logohr channel.
+
+    The manager is a Logohr in every real composition, so the entry lands in
+    the log stream and the alert threshold notifies the owning agent -- the
+    persistent thread ID targets the entry when the action fires outside a
+    session. Falls back to the standard logger for standalone instances.
+    """
+    # Dispatch to the log channel when the manager carries one.
+    log = getattr(option_buffer_manager, "log", None)
+    if log is None:
+        _logger.error(message)
+        return
+    await log("option_buffer_manager", "error", message, thread=thread)
+
+
 async def _fire_action(
     option_buffer_manager: OptionBufferManager,
     config: dict[str, Any],
@@ -196,51 +232,53 @@ async def _fire_action(
 
     Reads the action field from config, then dispatches to a built-in action
     (!read, !touch, !notify, !drop) or calls a custom function via the
-    option_buffer_manager's function manager.
+    option_buffer_manager's function manager. Failures are routed to the
+    manager's Logohr channel so the owning agent sees his error; the
+    persistent thread ID from the config targets the log entry when the
+    action fires outside a session.
     """
     # Guard against a missing or empty action field.
     action = config.get("name")
     if not action:
-        _logger.error(f"[OptionBufferManager] no action in config for '{origin}'")
+        await _log_agent_error(option_buffer_manager, f"action config on '{origin}' has no action name", config.get("persistent_thread_id"))
         return
 
     # Dispatch to a built-in action or treat the action as a custom function name.
     if action == "!read":
         result = await option_buffer_manager.read_buffer(origin)
         if not isinstance(result, dict) or not result.get("ok"):
-            _logger.error(f"[_fire_action] !read failed for '{origin}'")
+            await _log_agent_error(option_buffer_manager, f"!read failed for '{origin}': {_error_of(result)}", config.get("persistent_thread_id"))
 
     elif action == "!touch":
         result = await option_buffer_manager.write_buffer(origin, text="")
         if not isinstance(result, dict) or not result.get("ok"):
-            _logger.error(f"[_fire_action] !touch failed for '{origin}'")
+            await _log_agent_error(option_buffer_manager, f"!touch failed for '{origin}': {_error_of(result)}", config.get("persistent_thread_id"))
 
     elif action == "!notify":
         action_config = config.get("action_config")
         if isinstance(action_config, dict):
             error = await _do_notify(option_buffer_manager, action_config, origin)
             if error:
-                _logger.error(f"[_fire_action] !notify failed for '{origin}': {error}")
+                await _log_agent_error(option_buffer_manager, f"!notify failed for '{origin}': {error}", action_config.get("persistent_thread_id"))
 
     elif action == "!drop":
         # The buffer to drop comes from the config, defaulting to the origin.
         action_config = config.get("action_config") or {}
         target = action_config.get("buffer", origin)
 
-        # Drop the target buffer and log an error when the drop fails.
+        # Drop the target buffer and route a failure to the agent's log stream.
         result = await option_buffer_manager.drop_buffer(target)
         if not isinstance(result, dict) or not result.get("ok"):
-            _logger.error(f"[_fire_action] !drop failed for '{target}': {result.get('error', 'unknown')}")
+            await _log_agent_error(option_buffer_manager, f"!drop failed for '{target}': {_error_of(result)}", config.get("persistent_thread_id"))
 
     else:
         # Get the kwargs for the custom action.
         kwargs = config.get("kwargs", {})
 
-        # Call the custom action and log an error when it fails.
+        # Call the custom action and route a failure to the agent's log stream.
         result = await option_buffer_manager.call_function(action, kwargs)
         if not isinstance(result, dict) or not result.get("ok"):
-            error_msg = result.get("error", "unknown error") if isinstance(result, dict) else "unknown error"
-            _logger.error(f"[_fire_action] custom action '{action}' failed for '{origin}': {error_msg}")
+            await _log_agent_error(option_buffer_manager, f"custom action '{action}' failed for '{origin}': {_error_of(result)}", config.get("persistent_thread_id"))
 
 
 # -------------------------------------------------------------------------------------------------------------------- #

@@ -128,7 +128,7 @@ class TestRejectCreationIfOriginMissing:
 
 
 class TestRegisterOriginCascadeDrop:
-    def test_logs_error_when_buffer_name_not_option_buffer(self):
+    def test_logs_error_when_buffer_name_not_option_buffer(self, monkeypatch):
         buffer_manager = MagicMock()
         buffer = MagicMock()
         buffer.name = "STREAM"  # Not an option buffer
@@ -136,15 +136,15 @@ class TestRegisterOriginCascadeDrop:
         errors = []
         def capture_error(msg):
             errors.append(msg)
-        import petekit.text.option_buffer_manager as obm
-        obm._logger.error = capture_error
+        import petekit.text.option_buffer_manager as obm_module
+        monkeypatch.setattr(obm_module._logger, "error", capture_error)
 
         _register_origin_cascade_drop(buffer_manager, buffer, {})
 
         assert len(errors) == 1
         assert "does not match the option buffer pattern" in errors[0]
 
-    def test_logs_error_when_origin_buffer_not_found(self):
+    def test_logs_error_when_origin_buffer_not_found(self, monkeypatch):
         buffer_manager = MagicMock()
         buffer_manager.get_buffer.return_value = None
         buffer = MagicMock()
@@ -153,8 +153,8 @@ class TestRegisterOriginCascadeDrop:
         errors = []
         def capture_error(msg):
             errors.append(msg)
-        import petekit.text.option_buffer_manager as obm
-        obm._logger.error = capture_error
+        import petekit.text.option_buffer_manager as obm_module
+        monkeypatch.setattr(obm_module._logger, "error", capture_error)
 
         _register_origin_cascade_drop(buffer_manager, buffer, {})
 
@@ -547,4 +547,90 @@ class TestDoNotify:
         monkeypatch.setattr(obm, "notify_agent", failing_notify)
         error = await _do_notify(obm, {"prompt": "p"}, "origin")
         assert "failed to deliver notification" in error
+
+
+class TestActionErrorLogRouting:
+    """Action failures route to the manager's Logohr channel so the owning
+    agent sees his error -- with the persistent thread ID targeting the entry
+    when the action fires outside a session."""
+
+    async def test_custom_action_failure_lands_in_logohr_channel(self):
+        class ActionCapable(FunctionCaller, OptionBufferManager):
+            pass
+
+        mgr = ActionCapable(name=f"test-obm-{uuid.uuid4().hex[:8]}")
+        try:
+            # No function registered -- call_function fails with a clear error.
+            await _fire_action(mgr, {"name": "click_probe", "kwargs": {}}, "examples/chess/status.json")
+            log_buffer = mgr.get_buffer("log/option_buffer_manager")
+            assert log_buffer is not None
+            assert "custom action 'click_probe' failed for 'examples/chess/status.json'" in log_buffer.get_text()
+            assert "No function named 'click_probe'" in log_buffer.get_text()
+        finally:
+            mgr._watchdog.stop()
+            shutil.rmtree(mgr.instance_dir, ignore_errors=True)
+
+    async def test_failure_carries_persistent_thread_id(self, monkeypatch):
+        class ActionCapable(FunctionCaller, OptionBufferManager):
+            pass
+
+        mgr = ActionCapable(name=f"test-obm-{uuid.uuid4().hex[:8]}")
+        captured = {}
+
+        async def fake_log(channel, severity, message, thread=None):
+            captured["channel"] = channel
+            captured["message"] = message
+            captured["thread"] = thread
+
+        monkeypatch.setattr(mgr, "log", fake_log)
+        try:
+            await _fire_action(
+                mgr,
+                {"name": "click_probe", "kwargs": {}, "persistent_thread_id": "thread-9"},
+                "examples/chess/status.json",
+            )
+        finally:
+            mgr._watchdog.stop()
+            shutil.rmtree(mgr.instance_dir, ignore_errors=True)
+
+        assert captured["channel"] == "option_buffer_manager"
+        assert "custom action 'click_probe' failed" in captured["message"]
+        assert captured["thread"] == "thread-9"
+
+    async def test_bare_manager_falls_back_to_stderr(self, obm, monkeypatch, caplog):
+        # A standalone OptionBufferManager has no Logohr channel -- the error
+        # degrades to the standard logger instead of being swallowed.
+        async def failing_drop(target):
+            return {"ok": False, "error": "drop refused"}
+
+        monkeypatch.setattr(obm, "drop_buffer", failing_drop)
+        with caplog.at_level("ERROR", logger="option_buffer_manager"):
+            await _fire_action(obm, {"name": "!drop", "action_config": {"buffer": "nope"}}, "origin")
+        assert "!drop failed for 'nope': drop refused" in caplog.text
+
+    async def test_persistent_thread_id_injected_for_custom_actions(self, obm, monkeypatch):
+        # Inside a session the thread is injected at the action level and
+        # persisted into the option buffer text.
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[timer]", text='{"name": "my_action", "kwargs": {}}')
+        option_buffer = obm.get_buffer("origin[timer]")
+        config = json.loads(option_buffer.get_text())
+
+        monkeypatch.setattr(obm, "get_current_thread_id", lambda: "thread-42")
+        error = validate_and_prepare_action_config(obm, option_buffer, config, config)
+        assert error is None
+        assert config["persistent_thread_id"] == "thread-42"
+        assert '"persistent_thread_id": "thread-42"' in option_buffer.get_text()
+
+    async def test_persistent_thread_id_skipped_outside_session(self, obm):
+        # Outside a session there is no thread to inject -- the config is
+        # untouched and the update is not rejected.
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("origin[timer]", text='{"name": "my_action"}')
+        option_buffer = obm.get_buffer("origin[timer]")
+        config = json.loads(option_buffer.get_text())
+
+        error = validate_and_prepare_action_config(obm, option_buffer, config, config)
+        assert error is None
+        assert "persistent_thread_id" not in config
 
