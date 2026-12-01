@@ -51,6 +51,22 @@ Config: `{}`
 The function is compiled and registered. Its name is whatever you called it
 in the Python source — in the example above: `greet`.
 
+## The `self` argument
+
+Declare `self` as the first parameter to get access to the agent object
+itself. It is bound automatically — callers never pass it:
+
+```
+buffer: save_note.py
+content: async def save_note(self, text): await self.create_buffer("note", text=text)
+```
+
+- The parameter must be named exactly `self` — any other name becomes a
+  regular argument the caller has to supply.
+- Through `self` you reach all of the agent's own methods, e.g.
+  `await self.create_buffer(...)` or `await self.read_buffer(...)`.
+- Omit `self` entirely for functions that need no access to the agent object.
+
 ## Update a function
 
 Overwrite the source buffer (`my_module.py`) with new Python code. The `[python]`
