@@ -423,3 +423,35 @@ class TestCardNamespaces:
         # The new template is guarded while the card uses it.
         blocked = await dashboarder.drop_buffer("tmpl2")
         assert not blocked["ok"]
+
+
+class TestDashboardServersBuffer:
+    """The Dashboarder publishes the web server registry as a system buffer."""
+
+    async def test_buffer_lists_newly_registered_servers(self, dashboarder):
+        # The listing buffer is a derived mirror of the registry: a server
+        # registration appears without agent action, an unregistration disappears.
+        buffer = dashboarder.get_buffer("sys/dashboard_servers.json")
+        servers = json.loads(buffer.get_text())
+        assert isinstance(servers, list)
+        assert all(set(entry) == {"name", "host", "port"} for entry in servers)
+
+        result = await create_server(name="srv-list-test", port=0, host="127.0.0.1")
+        assert result is None
+
+        servers = json.loads(dashboarder.get_buffer("sys/dashboard_servers.json").get_text())
+        entry = next(entry for entry in servers if entry["name"] == "srv-list-test")
+        assert entry["host"] == "127.0.0.1"
+        assert isinstance(entry["port"], int)
+
+        web = get_server("srv-list-test")
+        stop_error = await web.stop()
+        assert stop_error is None
+        await unregister_server("srv-list-test")
+
+        servers = json.loads(dashboarder.get_buffer("sys/dashboard_servers.json").get_text())
+        assert all(entry["name"] != "srv-list-test" for entry in servers)
+
+    async def test_doc_names_the_listing_buffer(self, dashboarder):
+        doc = dashboarder.get_buffer("doc:dashboarder").get_text()
+        assert "sys/dashboard_servers.json" in doc

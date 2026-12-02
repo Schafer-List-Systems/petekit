@@ -23,7 +23,7 @@ from petekit.text.option_buffer_manager import (
     _origin_name_from_option_buffer_name,
     validate_and_prepare_action_config,
 )
-from petekit.connectivity.web_server import get_server
+from petekit.connectivity.web_server import add_registry_listener, get_server, list_servers
 
 
 _logger = logging.getLogger("dashboarder")
@@ -42,6 +42,8 @@ _DASHBOARD_SERVER_OPTION_BUFFER_PATTERN = r"^.+\[dashboard\]$"
 
 
 _DASHBOARDER_DOC_BUFFER = "doc:dashboarder"
+
+_DASHBOARD_SERVERS_BUFFER = "sys/dashboard_servers.json"
 
 _DASHBOARDER_DOC = """
 ## Dashboarder
@@ -108,6 +110,10 @@ Cards are placed on content buffers and subscribed to one or more dashboard serv
   path: str                        URL path where the dashboard is served (e.g. "/dashboards/my-dashboard")
   title: str                       Page title shown in the browser
   template: str                    Buffer name of the main template (see <main-template-buffer> above)
+
+The buffer `sys/dashboard_servers.json` lists the registered web servers.
+The `name` of a server goes into the `server` field; host and port locate
+the server for observing a dashboard in a browser.
 
 <content-buffer>                   Your data buffer. Any format — the card template parses the raw text payload as needed.
 <content-buffer>[dashboard-card]   Card configuration
@@ -1501,6 +1507,23 @@ async def _after_drop_dashboard_server(
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
+def _render_dashboard_servers_buffer() -> str:
+    """Render the web server listing for the agent-facing system buffer.
+
+    One entry per registered server: the name goes into the `server` field of
+    dashboard option buffer configs, host and port locate the server for
+    observing a dashboard in a browser.
+    """
+    # Build one entry per registered server.
+    entries = [
+        {"name": name, "host": info["host"], "port": info["port"]}
+        for name, info in list_servers().items()
+    ]
+
+    # Serialize as a JSON list -- the buffer content is read as JSON.
+    return json.dumps(entries, indent=2) + "\n"
+
+
 class Dashboarder(FunctionCaller, AgenticObject):
     """I am a dashboarder -- `doc:dashboarder` holds details.
     """
@@ -1512,6 +1535,11 @@ class Dashboarder(FunctionCaller, AgenticObject):
         self._create_buffer(_DASHBOARDER_DOC_BUFFER, text=_DASHBOARDER_DOC)
         self._create_buffer(f"{_DASHBOARDER_DOC_BUFFER}:main.html", text=_DEFAULT_DASHBOARD_HTML)
         self._create_buffer(f"{_DASHBOARDER_DOC_BUFFER}:card.html", text=_EXAMPLE_CARD_TEMPLATE)
+
+        # Subscribe to registry changes first, then seed the listing buffer --
+        # both are sync and atomic, so no registration can slip between them.
+        add_registry_listener(self._on_web_registry_change)
+        self._create_buffer(_DASHBOARD_SERVERS_BUFFER, text=_render_dashboard_servers_buffer())
 
         # In-memory registry of active dashboards, keyed by dashboard ID.
         self._dashboards: dict[str, Dashboard] = {}
@@ -1575,3 +1603,12 @@ class Dashboarder(FunctionCaller, AgenticObject):
             _after_drop_dashboard_server,
             apply_to_existing=True,
         )
+
+    async def _on_web_registry_change(self, server_name: str) -> None:
+        """Re-render the web server listing buffer -- the registry changed."""
+        # Overwrite the listing wholesale -- it is a derived mirror of the registry.
+        result = await self.create_buffer(
+            _DASHBOARD_SERVERS_BUFFER, text=_render_dashboard_servers_buffer(), overwrite=True
+        )
+        if not result.get("ok"):
+            await self.log("dashboarder", "error", f"failed to refresh '{_DASHBOARD_SERVERS_BUFFER}': {result.get('error')}")

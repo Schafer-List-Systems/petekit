@@ -13,6 +13,7 @@ import fastapi
 import uvicorn
 from fastapi import FastAPI
 from starlette.routing import Route
+from typing import Any
 
 
 _logger = logging.getLogger("web_server")
@@ -34,6 +35,16 @@ MountHook = Union[
     Callable[[str, str, str], Awaitable[None]],
 ]
 
+# RegistryListener type — called when a server is registered or unregistered.
+# Args: server_name (str) — the name the server is registered under.
+#
+# A listener may be a plain function or a coroutine function. The registry
+# awaits coroutine listeners when they fire.
+RegistryListener = Union[
+    Callable[[str], None],
+    Callable[[str], Awaitable[None]],
+]
+
 
 # -------------------------------------------------------------------------------------------------------------------- #
 # Public API                                                                                                           #
@@ -51,6 +62,24 @@ async def create_server(*, name: str, port: int, host: str = "localhost") -> str
 def get_server(name: str) -> WebServer | str:
     """Return the server registered under this name, or an error string if not registered."""
     return _registry.get_server(name)
+
+
+def list_servers() -> dict[str, dict[str, Any]]:
+    """Return all registered web servers keyed by name.
+
+    Each entry holds the host, port, running state, and the mounted endpoints.
+    """
+    return _registry.list_servers()
+
+
+def add_registry_listener(listener: RegistryListener) -> str | None:
+    """Subscribe a listener that is called with the server name on every register and unregister.
+
+    The listener may be a plain function or a coroutine function -- coroutine
+    listeners are awaited. Returns None on success, or an error string if the
+    listener is already registered.
+    """
+    return _registry.add_listener(listener)
 
 
 async def register_server(name: str, server: WebServer) -> str | None:
@@ -416,6 +445,9 @@ class WebServer:
 class WebRegistry:
     def __init__(self) -> None:
         self._servers: dict[str, WebServer] = {}
+        # Registry-change listeners -- called with the server name on every
+        # register and unregister so views of the registry can re-render.
+        self._listeners: list[RegistryListener] = []
 
     async def create_server(self, *, name: str, port: int, host: str = "localhost") -> str | None:
         """Create a FastAPI + uvicorn web server on host:port and register it.
@@ -462,6 +494,53 @@ class WebRegistry:
             return f"no server registered under name {name}"
         return server
 
+    def list_servers(self) -> dict[str, dict[str, Any]]:
+        """Return all registered servers keyed by name with their connection details."""
+        # Build one entry per registered server.
+        servers: dict[str, dict[str, Any]] = {}
+        for name, server in self._servers.items():
+            servers[name] = {
+                "host": server.config.host,
+                "port": server.config.port,
+                "running": server.is_running(),
+                "endpoints": server.mounted_endpoints(),
+            }
+
+        # Return the server listing.
+        return servers
+
+    def add_listener(self, listener: RegistryListener) -> str | None:
+        """Subscribe a listener called with the server name on every register and unregister.
+
+        Returns None on success, or an error string if the listener is already registered.
+        """
+        # Guard against duplicate subscriptions -- the same listener twice
+        # would receive every event twice.
+        if listener in self._listeners:
+            return "listener is already registered"
+
+        # Store the listener.
+        self._listeners.append(listener)
+
+        return None
+
+    async def _notify_listeners(self, server_name: str) -> None:
+        """Deliver a registry change to all listeners.
+
+        Sync listeners run inline; coroutine listeners are awaited. A failing
+        listener never breaks the registry change -- it is logged and skipped.
+        """
+        # Snapshot the listeners -- a listener may subscribe while we deliver.
+        for listener in list(self._listeners):
+            # Call the listener and await it when it is a coroutine function.
+            # A failing listener never breaks the registry change.
+            try:
+                result = listener(server_name)
+                if inspect.iscoroutine(result):
+                    await result
+            except Exception as exc:
+                _logger.error("[WebRegistry] listener failed for '%s': %s", server_name, exc)
+
     async def register_server(self, name: str, server: WebServer) -> str | None:
         """Register a running WebServer in the port registry.
 
@@ -484,6 +563,9 @@ class WebRegistry:
         # Register the server by putting it into the dictionary.
         self._servers[name] = server
 
+        # Notify the listeners -- the registry changed.
+        await self._notify_listeners(name)
+
     async def unregister_server(self, name: str) -> str | None:
         """Remove a stopped server from the port registry.
 
@@ -503,6 +585,9 @@ class WebRegistry:
 
         # Remove the server from the registry.
         del self._servers[name]
+
+        # Notify the listeners -- the registry changed.
+        await self._notify_listeners(name)
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
