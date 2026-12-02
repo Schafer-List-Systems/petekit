@@ -126,6 +126,9 @@ changing its content. The option buffer maps `!touch` to a config dict:
 
 `{_BEFORE_UPDATE_SUFFIX}` -- pre-update: fires before the origin buffer is updated.
 A hook function can inspect the old and new buffers and reject the update.
+To reject, the hook function returns an error string -- it is delivered as the
+error to whoever attempted the operation, so make it explain why. Return
+`None` to allow; a hook that does nothing allows the operation.
 You cannot use `!notify` or `!touch` here -- neither has a way to block the event.
 
 `{_AFTER_UPDATE_SUFFIX}`  -- post-update: fires after the origin buffer is updated.
@@ -133,6 +136,9 @@ You can use a hook function, `!notify`, or `!touch` here.
 
 `{_BEFORE_DROP_SUFFIX}`   -- pre-drop: fires before the origin buffer is dropped.
 A hook function can inspect the buffer and reject the drop.
+To reject, the hook function returns an error string -- it is delivered as the
+error to whoever attempted the operation, so make it explain why. Return
+`None` to allow; a hook that does nothing allows the operation.
 You cannot use `!notify` or `!touch` here -- neither has a way to block the event.
 
 `{_AFTER_DROP_SUFFIX}`    -- post-drop: fires after the origin buffer is dropped.
