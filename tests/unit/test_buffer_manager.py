@@ -958,6 +958,58 @@ class TestWriteBufferSemantics:
         assert bm.get_buffer("notes").get_text() == "hello"
 
 
+class TestWriteBufferHint:
+    """write_buffer returns a factual 'hint' naming what the write actually
+    did -- append/insert is easy to misread as a full replacement, so the
+    hint lets the agent notice a mismatch against his own intention."""
+
+    async def test_append_merge_no_new_lines(self, bm):
+        await bm.create_buffer("notes", text="alpha\nbeta")
+        result = await bm.write_buffer("notes", "X")
+        assert result["ok"]
+        assert result["hint"] == "Appended at the end; the written text merged into the previous last line; no new lines added."
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "alpha\nbetaX"
+
+    async def test_append_merge_with_new_lines(self, bm):
+        await bm.create_buffer("notes", text="alpha")
+        result = await bm.write_buffer("notes", "beta\ngamma")
+        assert result["hint"] == "Appended at the end; the first written line merged into the previous last line, 1 new line added."
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "alphabeta\ngamma"
+
+    async def test_append_leading_newline_is_clean(self, bm):
+        # A leading newline makes the merged segment empty -- the last line is
+        # untouched and the text lands as new lines.
+        await bm.create_buffer("notes", text="alpha")
+        result = await bm.write_buffer("notes", "\nbeta")
+        assert result["hint"] == "Appended 1 new line at the end."
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "alpha\nbeta"
+
+    async def test_insert_merge_hint(self, bm):
+        await bm.create_buffer("notes", text="one\ntwo")
+        result = await bm.write_buffer("notes", "1.5", pos=1)
+        assert result["hint"] == "Inserted at position 1; the written text merged into the existing line at position 1; no new lines added."
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "one\n1.5two"
+
+    async def test_insert_with_trailing_newline_is_clean(self, bm):
+        # A trailing newline makes the merged segment empty -- the existing line
+        # at pos keeps its content and the text lands as new lines before it.
+        await bm.create_buffer("notes", text="one\ntwo")
+        result = await bm.write_buffer("notes", "1.5\n", pos=0)
+        assert result["hint"] == "Inserted 1 new line at position 0."
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "1.5\none\ntwo"
+
+    async def test_empty_write_hint(self, bm):
+        await bm.create_buffer("notes", text="content")
+        result = await bm.write_buffer("notes", "")
+        assert result["hint"] == "No content changed; the write only touched the buffer."
+
+    async def test_empty_buffer_fill_hint(self, bm):
+        await bm.create_buffer("notes", text="")
+        result = await bm.write_buffer("notes", "hello")
+        assert result["hint"] == "Filled the empty buffer with the written text."
+        assert await bm.read_buffer("notes", raw=True, show_line_numbers=False) == "hello"
+
+
 # --------------------------------------------------------------------------------------------------
 # Context protection: the caller decides what the return value is worth
 # --------------------------------------------------------------------------------------------------

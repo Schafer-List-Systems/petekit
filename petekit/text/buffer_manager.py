@@ -1085,6 +1085,7 @@ def _over_size_hint(content: str, start: int, end: int, line_count: int) -> dict
 class BufferManager(AgenticObject):
     """I am a buffer manager. I hold multiple named buffers, each a list of lines in memory.
     - I can `create`, insert/append (`write`), search (`grep`), `read` ranges from, and edit (`edit` and `patch`) any named buffer.
+    - **Buffers are automatically persisted to disk** and survive a restart.
     - Read the "system:status:buffers" buffer to see what exists. Drop unused buffers when it becomes messy!
       Read it to get a JSON array of {name, lines} for each buffer.
     - Line indices are 0-based, just like Python array indexing.
@@ -1268,6 +1269,9 @@ class BufferManager(AgenticObject):
         no content: it bumps the modification time and fires the write hooks.
         Set pos to an integer (0-based line index) to insert at that position.
         Negative indices are relative to the end (Python array style).
+        The returned 'hint' names what the write actually did -- appended,
+        inserted, or merged into an existing line -- so an intended full
+        replacement that did not happen is visible in the result.
         """
         # Guard: reject unknown buffer names to keep write operations consistent.
         if name not in self._buffers:
@@ -1280,6 +1284,11 @@ class BufferManager(AgenticObject):
         if isinstance(resolved, dict):
             return resolved
         pos = resolved
+
+        # Capture the pre-write state the hint's wording depends on: whether the
+        # buffer held visible content and whether the write lands past the end.
+        was_empty = total == 0 or (total == 1 and buf.lines[0].data == "")
+        appended = pos >= total
 
         # Produce the alias with the written content; propagate error dicts directly.
         write_result = buf.inserted_buffer(text, pos)
@@ -1312,7 +1321,33 @@ class BufferManager(AgenticObject):
             write_args,
         )
 
-        return {"ok": True, "lines_written": count, "total_lines": len(buf.lines)}
+        # Build the hint that names what the write actually did -- append/insert
+        # is easy to misread as a full replacement, and the merge into an
+        # existing line is silent. The hint is purely factual: it lets the
+        # agent notice a mismatch against his own intention and correct it.
+        plural = "s" if count - 1 != 1 else ""
+        if not text:
+            hint = "No content changed; the write only touched the buffer."
+        elif was_empty:
+            hint = "Filled the empty buffer with the written text."
+        elif appended:
+            if text.split("\n")[0]:
+                if count > 1:
+                    hint = f"Appended at the end; the first written line merged into the previous last line, {count - 1} new line{plural} added."
+                else:
+                    hint = "Appended at the end; the written text merged into the previous last line; no new lines added."
+            else:
+                hint = f"Appended {count - 1} new line{plural} at the end."
+        else:
+            if text.split("\n")[-1]:
+                if count > 1:
+                    hint = f"Inserted at position {pos}; the last written line merged into the existing line at position {pos}, {count - 1} new line{plural} added."
+                else:
+                    hint = f"Inserted at position {pos}; the written text merged into the existing line at position {pos}; no new lines added."
+            else:
+                hint = f"Inserted {count - 1} new line{plural} at position {pos}."
+
+        return {"ok": True, "lines_written": count, "total_lines": len(buf.lines), "hint": hint}
 
     @tool
     async def drop_buffer(self, name: str) -> dict[str, Any]:
