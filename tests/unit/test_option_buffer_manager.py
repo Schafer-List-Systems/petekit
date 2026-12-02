@@ -527,7 +527,9 @@ class TestDoNotify:
         assert "the payload" in sent[0]
         assert "fired at" in sent[0]
 
-    async def test_default_prompt_truncated_for_large_content(self, obm, monkeypatch):
+    async def test_default_prompt_surrogate_for_large_content(self, obm, monkeypatch):
+        # Over budget: a preview of the content head plus the over-size
+        # guidance instead of the full content.
         await obm.create_buffer("origin", text="x" * (obm._MAX_CHUNK_CHARS + 1))
         sent = []
 
@@ -537,8 +539,25 @@ class TestDoNotify:
         monkeypatch.setattr(obm, "notify_agent", fake_notify)
         await _do_notify(obm, {}, "origin")
         assert len(sent) == 1
-        assert "content exceeds" in sent[0]
-        assert "the payload" not in sent[0] and "xxx" not in sent[0]
+        assert "exceeds the 8000-char budget" in sent[0]
+        assert "xxx" in sent[0]  # the preview shows the head of the content
+        assert "Heaviest lines" in sent[0]  # single long line: heaviest-lines hint
+
+    async def test_default_prompt_bucket_guidance_for_many_lines(self, obm, monkeypatch):
+        # Many over-long lines: the heaviest-lines hint does not apply and the
+        # bucket distribution guides a narrowed read instead.
+        await obm.create_buffer("origin", text="\n".join(["x" * 500] * 30))
+        sent = []
+
+        async def fake_notify(prompt, persistent_thread_id=None):
+            sent.append(prompt)
+
+        monkeypatch.setattr(obm, "notify_agent", fake_notify)
+        await _do_notify(obm, {}, "origin")
+        assert len(sent) == 1
+        assert "exceeds the 8000-char budget" in sent[0]
+        assert "Bucket distribution" in sent[0]
+        assert "xxx" in sent[0]
 
     async def test_notify_failure_returns_error_string(self, obm, monkeypatch):
         async def failing_notify(prompt, persistent_thread_id=None):

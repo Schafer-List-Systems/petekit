@@ -11,6 +11,7 @@ from .buffer_manager import (
     Buffer,
     BufferManager,
     HookPoint,
+    _over_size_hint,
 )
 
 _logger = logging.getLogger("option_buffer_manager")
@@ -166,8 +167,10 @@ async def _do_notify(
     # Extract the prompt -- use a default hint if absent.
     prompt = action_config.get("prompt")
     if not prompt:
-        # Build a two-line default: timestamp header, then the buffer content or a
-        # truncation hint when the content exceeds the max-chunk threshold.
+        # Build the default: a timestamp header, then the buffer content --
+        # full when it fits the max-chunk budget, otherwise a preview plus
+        # the over-size guidance so the agent knows what the buffer is about
+        # and how to read it in bounded ranges.
         now = datetime.datetime.now()
         timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -179,12 +182,23 @@ async def _do_notify(
             _logger.error(f"[_do_notify] origin buffer '{origin}' not found")
             content = ""
 
-        # Choose the full content or a truncation hint based on the max-chunk threshold.
+        header = f"[notification] fired at {timestamp} on buffer '{origin}'"
+
+        # Over budget: a preview plus the buffer manager's own over-size hint
+        # -- heaviest lines when few suffice, bucket distribution otherwise.
         if len(content) > option_buffer_manager._MAX_CHUNK_CHARS:
-            # Content exceeds the threshold -- provide a hint instead of the full content.
-            prompt = f"[notification] fired at {timestamp} on buffer '{origin}' (content exceeds {option_buffer_manager._MAX_CHUNK_CHARS} chars)"
+            line_count = len(content.splitlines())
+            hint = _over_size_hint(content, 0, line_count, line_count)["error"]
+            prompt = (
+                f"{header}\n\n"
+                f"The buffer content ({len(content)} chars) exceeds the "
+                f"{option_buffer_manager._MAX_CHUNK_CHARS}-char budget. Preview:\n\n"
+                f"{content[:500]}...\n\n"
+                f"Chunk info (help for planning a partial read):\n"
+                f"{hint}"
+            )
         else:
-            prompt = f"[notification] fired at {timestamp} on buffer '{origin}'\n\n{content}"
+            prompt = f"{header}\n\n{content}"
 
     # Extract the persistent_thread_id -- may already be injected.
     persistent_thread_id = action_config.get("persistent_thread_id")
