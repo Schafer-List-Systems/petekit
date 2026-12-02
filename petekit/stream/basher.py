@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
@@ -183,6 +185,51 @@ async def _bash_send_hook(basher, title: str, text: str = "", flush: bool = True
     return f"Sent {len(text)} chars to process '{handle.title}'."
 
 
+async def _terminate_bash_process(handle: BashHandle, grace: float = 5.0) -> None:
+    """Terminate a bash handle's whole process group and await its death.
+
+    The process is spawned in its own session, so SIGTERM to the process group
+    reaches the shell and every child the script spawned -- signalling only the
+    shell would leave those children running as orphans. A process ignoring
+    SIGTERM is escalated to SIGKILL for the group after the grace period, and
+    death is awaited so no zombie lingers and the exit code is real. Children
+    that escape the group by calling setsid themselves are not covered.
+    """
+    # Guard: nothing to terminate when the process is absent or already gone.
+    process = handle.process
+    if process is None or process.returncode is not None:
+        handle.closed = True
+        handle.exit_code = process.returncode if process is not None else None
+        return
+
+    # Signal the whole process group -- children spawned by the script die with it.
+    pgid = None
+    try:
+        pgid = os.getpgid(process.pid)
+    except ProcessLookupError:
+        pass
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    # Await death within the grace period; escalate to SIGKILL for the group.
+    try:
+        await asyncio.wait_for(process.wait(), timeout=grace)
+    except asyncio.TimeoutError:
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        await process.wait()
+
+    # Record the final state -- death is awaited, so the exit code is real.
+    handle.closed = True
+    handle.exit_code = process.returncode
+
+
 async def _bash_read_loop(basher, handle: BashHandle) -> None:
     """Continuously read stdout and stderr from the process using concurrent tasks."""
     stdout = handle.process.stdout
@@ -235,20 +282,8 @@ async def _bash_read_loop(basher, handle: BashHandle) -> None:
         raise
 
     finally:
-        # Clean up: mark the handle closed, reap the subprocess, refresh the processes listing.
-        handle.closed = True
-        if handle.process:
-            # A cancelled read loop leaves the subprocess running -- terminate it so the reap returns.
-            if handle.process.returncode is None:
-                handle.process.terminate()
-            try:
-                await handle.process.wait()
-            except asyncio.CancelledError:
-                handle.process.kill()
-            handle.exit_code = handle.process.returncode
-
-        else:
-            handle.exit_code = None
+        # Clean up: terminate the whole process group, reap the subprocess, refresh the listing.
+        await _terminate_bash_process(handle)
 
         # Publish the final state to the status buffer so hooks can react to completion.
         # Skip when a respawn already replaced this handle -- the new run owns the status now.
@@ -363,6 +398,8 @@ async def after_create_bash_buffer(
     stdin_buf.register_hook(HookPoint.AFTER_UPDATE_BUFFER, "bash_send", _bash_forward)
 
     # Launch: fork the subprocess with connected stdin/stdout/stderr pipes.
+    # The own session makes the process a group leader -- teardown can signal
+    # the whole group, so children the script spawns die with it.
     process: asyncio.subprocess.Process | None = None
     try:
         process = await asyncio.create_subprocess_exec(
@@ -373,6 +410,7 @@ async def after_create_bash_buffer(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=None,
+            start_new_session=True,
         )
     except Exception as e:
         return f"Failed to start process: {e}"
@@ -414,28 +452,20 @@ async def after_drop_bash_buffer(
     # This means the buffer was created but the process was never registered —
     # the after_create hook must have failed partway through.
     if title not in basher.bash_processes:
-        import logging
-        logging.error(f"[after_drop_bash_buffer] no process for '{buffer.name}' — after_create must have failed partway through.")
+        _logger.error(f"[after_drop_bash_buffer] no process for '{buffer.name}' — after_create must have failed partway through.")
         return
     handle = basher.bash_processes.pop(title)
 
-    # Stop: cancel the read loop task and terminate the subprocess.
+    # Stop: cancel the read loop -- its cleanup terminates the whole process
+    # group and awaits death -- then drop the four associated stream buffers.
     if handle.task:
         handle.task.cancel()
-    if handle.process and handle.process.returncode is None:
-        handle.process.terminate()
-
-        # Wait for the process to exit, then kill it if it times out.
+    await _terminate_bash_process(handle)
+    if handle.task:
         try:
-            await asyncio.wait_for(handle.process.wait(), timeout=5.0)
-        except asyncio.TimeoutError:
-            # Force-kill the process after the graceful timeout.
-            handle.process.kill()
+            await handle.task
         except asyncio.CancelledError:
-            # Force-kill the process when cancelled.
-            handle.process.kill()
-    handle.closed = True
-    handle.exit_code = handle.process.returncode if handle.process else None
+            pass
 
     # Drop the four associated stream buffers.
     for buf_name in (
@@ -554,7 +584,9 @@ async def _spawn_bash_process(
     # Register AFTER_UPDATE_BUFFER on stdin to forward writes to the process.
     stdin_buf.register_hook(HookPoint.AFTER_UPDATE_BUFFER, "bash_send", _bash_forward, overwrite_existing=True)
 
-    # Launch the subprocess with connected stdin/stdout/stderr pipes.
+    # Launch the subprocess with connected stdin/stdout/stderr pipes. The own
+    # session makes the process a group leader -- teardown can signal the
+    # whole group, so children the script spawns die with it.
     process: asyncio.subprocess.Process | None = None
     try:
         process = await asyncio.create_subprocess_exec(
@@ -565,6 +597,7 @@ async def _spawn_bash_process(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=None,
+            start_new_session=True,
         )
     except Exception as e:
         return f"failed to start process: {e}"
@@ -717,23 +750,16 @@ async def _after_drop_bash_option(
     # Remove the handle from the processes dictionary.
     handle = basher.bash_processes.pop(origin_name)
 
-    # Stop: cancel the read loop task and terminate the subprocess.
+    # Stop: cancel the read loop -- its cleanup terminates the whole process
+    # group and awaits death -- then drop the four associated sub-buffers.
     if handle.task:
         handle.task.cancel()
-    if handle.process and handle.process.returncode is None:
-        handle.process.terminate()
-
-        # Wait for the process to exit, then kill it if it times out.
+    await _terminate_bash_process(handle)
+    if handle.task:
         try:
-            await asyncio.wait_for(handle.process.wait(), timeout=5.0)
-        except asyncio.TimeoutError:
-            # Force-kill the process after the graceful timeout.
-            handle.process.kill()
+            await handle.task
         except asyncio.CancelledError:
-            # Force-kill the process when cancelled.
-            handle.process.kill()
-    handle.closed = True
-    handle.exit_code = handle.process.returncode if handle.process else None
+            pass
 
     # Drop the four associated sub-buffers.
     for buf_name in (
@@ -750,70 +776,6 @@ async def _after_drop_bash_option(
 
     # Confirm the cleanup is complete.
     _logger.info(f"[>>] process '{origin_name}' terminated, sub-buffers removed")
-
-
-async def _before_drop_command(
-    basher: Basher,
-    buffer: Buffer,
-    args: dict[str, Any],
-) -> str | None:
-    """BEFORE_DROP_BUFFER hook on the script buffer -- allow the drop."""
-    return None
-
-
-async def _after_drop_command(
-    basher: Basher,
-    buffer: Buffer,
-    args: dict[str, Any],
-) -> str | None:
-    """AFTER_DROP_BUFFER hook on the script buffer -- clean up when the command buffer is dropped directly."""
-    # Look up the handle for this origin.
-    origin_name = buffer.name
-    if origin_name not in basher.bash_processes:
-        return None
-
-    # Remove the handle from the processes dictionary.
-    handle = basher.bash_processes.pop(origin_name)
-
-    # Stop: cancel the read loop task and terminate the subprocess.
-    if handle.task:
-        handle.task.cancel()
-    if handle.process and handle.process.returncode is None:
-        handle.process.terminate()
-
-        # Wait for the process to exit, then kill it if it times out.
-        try:
-            await asyncio.wait_for(handle.process.wait(), timeout=5.0)
-        except asyncio.TimeoutError:
-            # Force-kill the process after the graceful timeout.
-            handle.process.kill()
-        except asyncio.CancelledError:
-            # Force-kill the process when cancelled.
-            handle.process.kill()
-    handle.closed = True
-    handle.exit_code = handle.process.returncode if handle.process else None
-
-    # Derive the option buffer name and drop it.
-    option_name = origin_name + _BASH_SUFFIX
-    option_exists = basher.get_buffer(option_name)
-    if option_exists is not None:
-        await basher.drop_buffer(option_name)
-
-    # Drop the four associated sub-buffers.
-    for buf_name in (
-        handle.stdin_buffer,
-        handle.stdout_buffer,
-        handle.stderr_buffer,
-        handle.status_buffer,
-    ):
-        if buf_name:
-            await basher.drop_buffer(buf_name)
-
-    # Refresh the system process list.
-    await _refresh_bash_processes_buffer(basher)
-
-    # Confirm the cleanup is complete.
-    _logger.info(f"[>>] process '{origin_name}' cleaned up after command buffer drop")
 
 
 # -------------------------------------------------------------------------------------------------------------------- #

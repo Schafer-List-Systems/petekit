@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
 
 import pytest
@@ -202,3 +203,39 @@ class TestLegacyBashBufferFlow:
 
         assert not result["ok"]
         assert "Empty bash buffer" in result["error"]
+
+
+class TestProcessGroupTermination:
+    """Dropping the [bash] option terminates the whole process group -- children
+    the script spawned die with the shell, and death is awaited, not assumed."""
+
+    async def test_drop_option_terminates_child_processes(self, basher):
+        await basher.create_buffer("leaker.sh", text="echo started; sleep 300.777\n")
+        await basher.create_buffer("leaker.sh[bash]", text="{}")
+        await _wait_until(lambda: basher.get_buffer("leaker.sh:status") is not None)
+
+        await basher.drop_buffer("leaker.sh[bash]")
+
+        # The child sleep died with the shell -- the process group was signalled.
+        def child_gone() -> bool:
+            return subprocess.run(["pgrep", "-f", "sleep 300.777"], capture_output=True).returncode != 0
+
+        await _wait_until(child_gone, timeout=10.0)
+
+    async def test_drop_escalates_to_sigkill_and_awaits_death(self, basher):
+        """A script trapping SIGTERM is escalated to SIGKILL -- the drop returns
+        after the process is really dead (exit code is real, no zombie lingers)."""
+        await basher.create_buffer("stubborn.sh", text="trap '' TERM; echo started; sleep 300.778\n")
+        await basher.create_buffer("stubborn.sh[bash]", text="{}")
+        await _wait_until(lambda: basher.get_buffer("stubborn.sh:status") is not None)
+        handle = basher.bash_processes["stubborn.sh"]
+
+        await basher.drop_buffer("stubborn.sh[bash]")
+
+        def group_gone() -> bool:
+            return subprocess.run(["pgrep", "-f", "sleep 300.778"], capture_output=True).returncode != 0
+
+        await _wait_until(group_gone, timeout=10.0)
+        assert basher.get_buffer("stubborn.sh:status") is None
+        assert handle.closed
+        assert handle.exit_code is not None
