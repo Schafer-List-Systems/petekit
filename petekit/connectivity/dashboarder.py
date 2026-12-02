@@ -19,6 +19,7 @@ from petekit.function.function_caller import FunctionCaller
 from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint
 from petekit.text.option_buffer_manager import (
     _fire_action,
+    _log_agent_error,
     _origin_name_from_option_buffer_name,
     validate_and_prepare_action_config,
 )
@@ -118,6 +119,14 @@ Cards are placed on content buffers and subscribed to one or more dashboard serv
                                    manager: {"name": "!touch"|"!read"|"!notify"|"<function>", ...}.
                                    Dropping the content buffer removes the card as well -- the
                                    card dies with its origin buffer.
+
+Card IDs are namespaced per dashboard: they must be unique within one
+dashboard (a duplicate is rejected at create), but different dashboards may
+use the same card ID independently -- pilots do not need to know each other's
+IDs. A card may be shared across dashboards by listing several in `servers`.
+Best practice: prefix the card ID with the use case or dashboard name
+(e.g. "chess-status") so IDs stay unambiguous when one pilot maintains
+multiple dashboards.
 
 <card-template-buffer>             Card template buffer (HTML + JS)
   HTML fragment inserted into the card layer.
@@ -353,6 +362,14 @@ _EXAMPLE_CARD_TEMPLATE = """
 
 
 @dataclass
+class CardEntry:
+    """A card registered in a dashboard's namespace: config plus its option buffer name."""
+    card_id: str
+    option_buffer_name: str
+    config: dict[str, Any]
+
+
+@dataclass
 class Dashboard:
     """Represents a single running dashboard instance."""
     id: str
@@ -360,6 +377,9 @@ class Dashboard:
     title: str
     config: dict[str, Any]
     clients: set[DashboardClient] = field(default_factory=set)
+    # Card registry: card IDs are namespaced per dashboard -- the same ID may
+    # live on different dashboards, but only once per dashboard.
+    cards: dict[str, CardEntry] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -427,6 +447,9 @@ async def serve_dashboard(
     # Register the dashboard in the dashboarder's registry.
     dashboarder._dashboards[dashboard_id] = dashboard
 
+    # Seed the card registry from card option buffers already targeting this dashboard.
+    await _seed_dashboard_cards(dashboarder, dashboard)
+
     # Return the Dashboard.
     return dashboard
 
@@ -479,83 +502,120 @@ async def _broadcast_to_dashboard(
     return None
 
 
-async def _replay_cards_to_client(
+def _parse_card_config(buffer: Buffer) -> dict[str, Any] | None:
+    """Read and parse a card option buffer's config -- None when unreadable or not a dict."""
+    # Guard that the buffer exists and carries text.
+    text = buffer.get_text()
+    if not text:
+        return None
+
+    # Parse the config JSON and guard that it is a dict.
+    try:
+        config: dict[str, Any] = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(config, dict):
+        return None
+
+    # Return the parsed config.
+    return config
+
+
+def _create_card_event(
+    dashboarder: Dashboarder,
+    card_id: str,
+    template_name: str | None,
+    origin_name: str,
+) -> dict[str, Any] | None:
+    """Build a create_card event with fresh template content and payload -- None when unresolved."""
+    # Resolve the template buffer for the card HTML.
+    template_buffer = dashboarder.get_buffer(template_name) if template_name else None
+    if template_buffer is None:
+        return None
+
+    # Resolve the origin content buffer for the card payload.
+    content_buffer = dashboarder.get_buffer(origin_name)
+    if content_buffer is None:
+        return None
+
+    # Build the create_card event payload.
+    return {
+        "event": "create_card",
+        "id": card_id,
+        "template": template_buffer.get_text(),
+        "payload": content_buffer.get_text(),
+    }
+
+
+async def _seed_dashboard_cards(
     dashboarder: Dashboarder,
     dashboard: Dashboard,
-    client: DashboardClient,
 ) -> None:
-    """Replay all existing dashboard cards to a newly connected client.
+    """Populate a freshly mounted dashboard's card registry from existing card option buffers.
 
-    Iterate all card option buffers whose servers list includes this dashboard.
-    For each card, send a create_card event to the single new client so the
-    browser can render the full current state of the dashboard on connect.
+    One scan over the card option buffers -- the in-memory counterpart of the
+    cards' own registration, covering dashboards mounted after their cards.
+    A card ID already taken on this dashboard keeps the first registration and
+    routes a Logohr error naming the clash.
     """
-    # Derive the target dashboard ID to filter cards by subscription.
-    dashboard_id = dashboard.id
-
     # Scan all buffers to find card option buffers that target this dashboard.
     for buf_name in dashboarder.list_buffers():
         # Skip buffers that are not dashboard card option buffers.
         if not re.match(_DASHBOARD_CARD_OPTION_BUFFER_PATTERN, buf_name):
             continue
 
-        # Resolve the option buffer for this card.
+        # Read and parse the card config, skipping unreadable ones.
         option_buffer = dashboarder.get_buffer(buf_name)
         if option_buffer is None:
             continue
-
-        # Read and parse the card config from the option buffer text.
-        text = option_buffer.get_text()
-        if not text:
-            continue
-
-        # Parse the config JSON and guard that it is a dict.
-        try:
-            config: dict[str, Any] = json.loads(text)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(config, dict):
-            continue
-
-        # Extract the card ID, template name, and servers list from the config.
-        card_id = config.get("id")
-        template_name = config.get("template")
-        servers: list[str] = config.get("servers", [])
-        if not card_id or not template_name:
+        config = _parse_card_config(option_buffer)
+        if config is None:
             continue
 
         # Skip cards not served by this dashboard.
-        if dashboard_id not in servers:
+        card_id = config.get("id")
+        servers: list[str] = config.get("servers", [])
+        if not card_id or dashboard.id not in servers:
             continue
 
-        # Resolve the template buffer to get the card HTML.
-        template_buffer = dashboarder.get_buffer(template_name)
-        if template_buffer is None:
+        # Guard that the card ID is free on this dashboard: the first card keeps
+        # the slot and the clash is routed to the Logohr channel so the owning
+        # agent gets the hint what went wrong.
+        existing = dashboard.cards.get(card_id)
+        if existing is not None:
+            await _log_agent_error(
+                dashboarder,
+                f"dashboard '{dashboard.id}': card id '{card_id}' from '{buf_name}' clashes with "
+                f"'{existing.option_buffer_name}' -- the first card keeps the slot",
+                dashboarder.get_current_thread_id(),
+            )
             continue
 
-        # Read the template text for the card.
-        template_content = template_buffer.get_text()
+        # Register the card in the dashboard's namespace.
+        dashboard.cards[card_id] = CardEntry(card_id=card_id, option_buffer_name=buf_name, config=config)
 
-        # Resolve the origin content buffer to get the card payload.
-        origin_name = _origin_name_from_option_buffer_name(buf_name)
+
+async def _replay_cards_to_client(
+    dashboarder: Dashboarder,
+    dashboard: Dashboard,
+    client: DashboardClient,
+) -> None:
+    """Replay all cards registered on this dashboard to a newly connected client.
+
+    Iterate the dashboard's card registry so the browser can render the full
+    current state of the dashboard on connect.
+    """
+    # Send a create_card event per registered card to the single new client.
+    for card_id, entry in dashboard.cards.items():
+        # Derive the content buffer name for the card payload.
+        origin_name = _origin_name_from_option_buffer_name(entry.option_buffer_name)
         if origin_name is None:
             continue
 
-        # Resolve the content buffer from the origin name.
-        content_buffer = dashboarder.get_buffer(origin_name)
-        if content_buffer is None:
+        # Build the create_card event with fresh template content and payload.
+        event = _create_card_event(dashboarder, card_id, entry.config.get("template"), origin_name)
+        if event is None:
             continue
-
-        # Read the payload from the content buffer.
-        payload = content_buffer.get_text()
-
-        # Build the create_card event payload.
-        event = {
-            "event": "create_card",
-            "id": card_id,
-            "template": template_content,
-            "payload": payload,
-        }
 
         # Send the create_card event to the single new client.
         try:
@@ -640,8 +700,11 @@ async def _ws_message_handler(
     """Handle a single WebSocket message from the browser.
 
     Dispatches click_card events to the on_click actions configured on the
-    clicked card's option buffer. Each action fires against the card's
-    content buffer via the option buffer manager's action machinery.
+    clicked card's option buffer. Card IDs are namespaced per dashboard: the
+    click resolves against the receiving dashboard's card registry only, so
+    the same card ID on another dashboard never interferes. Each action fires
+    against the card's content buffer via the option buffer manager's action
+    machinery.
     """
     # Guard that the message is a click event carrying a card ID.
     if not isinstance(data, dict) or data.get("event") != "click_card":
@@ -650,44 +713,22 @@ async def _ws_message_handler(
     if not isinstance(card_id, str) or not card_id:
         return
 
-    # Scan the card option buffers for the config whose card ID matches the click.
-    # The first match wins -- card IDs are expected to be unique.
-    for buf_name in dashboarder.list_buffers():
-        # Skip buffers that are not dashboard card option buffers.
-        if not re.match(_DASHBOARD_CARD_OPTION_BUFFER_PATTERN, buf_name):
-            continue
-
-        # Read and parse the card config, skipping unreadable ones.
-        option_buffer = dashboarder.get_buffer(buf_name)
-        if option_buffer is None:
-            continue
-        text = option_buffer.get_text()
-        if not text:
-            continue
-        try:
-            config: dict[str, Any] = json.loads(text)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(config, dict):
-            continue
-
-        # Skip cards with a different ID.
-        if config.get("id") != card_id:
-            continue
-
-        # Derive the content buffer name -- the actions fire against it.
-        origin_name = _origin_name_from_option_buffer_name(buf_name)
-        if origin_name is None:
-            continue
-
-        # Fire each configured on_click action against the content buffer.
-        for action in config.get("on_click", []):
-            await _fire_action(dashboarder, action, origin_name)
-
+    # Resolve the card in this dashboard's namespace -- other dashboards'
+    # cards with the same ID are invisible here by construction.
+    entry = dashboard.cards.get(card_id)
+    if entry is None:
+        # Log the unmatched click at debug level -- stale clicks from removed cards are harmless.
+        _logger.debug(f"[Dashboarder] WS[{dashboard.id}] click for unknown card '{card_id}'")
         return
 
-    # Log the unmatched click at debug level -- stale clicks from removed cards are harmless.
-    _logger.debug(f"[Dashboarder] WS[{dashboard.id}] click for unknown card '{card_id}'")
+    # Derive the content buffer name -- the actions fire against it.
+    origin_name = _origin_name_from_option_buffer_name(entry.option_buffer_name)
+    if origin_name is None:
+        return
+
+    # Fire each configured on_click action against the content buffer.
+    for action in entry.config.get("on_click", []):
+        await _fire_action(dashboarder, action, origin_name)
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -940,6 +981,18 @@ def _before_create_dashboard_card(
             if server_id not in dashboarder._dashboards:
                 return f"dashboard server with id '{server_id}' does not exist"
 
+        # Reject when the card ID is already taken on any target dashboard --
+        # card IDs are namespaced per dashboard, so the same ID may live on
+        # different dashboards but only once per dashboard. The card's own
+        # registration is exempt so updating an existing card passes.
+        for server_id in config["servers"]:
+            existing = dashboarder._dashboards[server_id].cards.get(config["id"])
+            if existing is not None and existing.option_buffer_name != option_buffer.name:
+                return (
+                    f"card id '{config['id']}' is already used on dashboard '{server_id}' "
+                    f"by '{existing.option_buffer_name}' in '{option_buffer.name}'"
+                )
+
     # Guard 'on_click' only when it is present -- it is optional.
     if "on_click" in config:
         # The on_click actions must be a list of action configs.
@@ -965,8 +1018,8 @@ async def _after_create_dashboard_card(
     """Called after the dashboard card option buffer is created on a content buffer.
 
     Extract the card 'id' and 'template' from the option buffer. Look up the
-    template buffer by name to get the HTML shell and the update function.
-    Then:
+    template buffer by name to get the HTML shell. Then:
+      - register the card in each running target dashboard's namespace
       - register the card with the frontend over the WebSocket (send "create_card")
       - register _after_update_content_buffer on the content buffer to push live updates
     """
@@ -994,23 +1047,31 @@ async def _after_create_dashboard_card(
     if not card_id or not template_name:
         return
 
-    # Resolve the template buffer to get the card HTML and update function.
+    # Resolve the template buffer to register the card hooks on it.
     template_buffer = dashboarder.get_buffer(template_name)
     if template_buffer is None:
         return
-
-    # Read the raw template text for the card.
-    template_content = template_buffer.get_text()
 
     # Guard that the origin name was derived successfully.
     origin_name = _origin_name_from_option_buffer_name(option_buffer.name)
     if origin_name is None:
         return
 
-    # Resolve the content buffer from the origin name to get the card payload.
+    # Resolve the content buffer to register the live-update hook on it.
     content_buffer = dashboarder.get_buffer(origin_name)
     if content_buffer is None:
         return
+
+    # Register the card in each running target dashboard's namespace.
+    for server_id in servers:
+        # Skip servers that are not running.
+        dashboard = dashboarder._dashboards.get(server_id)
+        if dashboard is None:
+            continue
+
+        # Register -- the ID was validated free, and re-putting our own entry
+        # (overwrite-create) is idempotent.
+        dashboard.cards[card_id] = CardEntry(card_id=card_id, option_buffer_name=option_buffer.name, config=config)
 
     # Register the content buffer hook for live updates.
     content_buffer.register_hook(
@@ -1019,37 +1080,31 @@ async def _after_create_dashboard_card(
         _after_update_content_buffer,
     )
 
-    # Register the card template buffer hooks for refresh and drop guard.
+    # Register the card template buffer hooks for refresh and drop guard,
+    # keyed by the option buffer name -- globally unique, unlike the card ID.
     template_buffer.register_hook(
         HookPoint.AFTER_UPDATE_BUFFER,
-        f"_dashboard_card_template_refresh_{card_id}",
+        f"_dashboard_card_template_refresh_{option_buffer.name}",
         _after_update_card_template,
     )
     template_buffer.register_hook(
         HookPoint.BEFORE_DROP_BUFFER,
-        f"_dashboard_card_template_guard_{card_id}",
+        f"_dashboard_card_template_guard_{option_buffer.name}",
         _before_drop_card_template,
     )
 
-    # Read the payload from the content buffer.
-    payload = content_buffer.get_text()
+    # Build the create_card event with fresh template content and payload.
+    event = _create_card_event(dashboarder, card_id, template_name, origin_name)
 
-    # Build the create_card event payload.
-    event = {
-        "event": "create_card",
-        "id": card_id,
-        "template": template_content,
-        "payload": payload,
-    }
-
-    # Broadcast the create_card event to each target dashboard server.
+    # Broadcast the create_card event to each running target dashboard server.
     for server_id in servers:
         # Skip servers that are not running.
         if server_id not in dashboarder._dashboards:
             continue
 
         # Broadcast the create_card event to the target dashboard.
-        await _broadcast_to_dashboard(dashboarder, event, server_id)
+        if event is not None:
+            await _broadcast_to_dashboard(dashboarder, event, server_id)
 
 
 async def _after_drop_dashboard_card(
@@ -1090,19 +1145,37 @@ async def _after_drop_dashboard_card(
             "_dashboard_content_refresh",
         )
 
-    # Unregister the card template buffer hooks.
+    # Unregister the card template buffer hooks -- keyed by the option buffer
+    # name they were registered under.
     if template_name:
         template_buffer = dashboarder.get_buffer(template_name)
         if template_buffer is not None:
             template_buffer.unregister_hook(
                 HookPoint.AFTER_UPDATE_BUFFER,
-                f"_dashboard_card_template_refresh_{card_id}",
+                f"_dashboard_card_template_refresh_{option_buffer.name}",
             )
             template_buffer.unregister_hook(
                 HookPoint.BEFORE_DROP_BUFFER,
-                f"_dashboard_card_template_guard_{card_id}",
+                f"_dashboard_card_template_guard_{option_buffer.name}",
             )
     if not servers:
+        return
+
+    # Remove the card from each running target dashboard's namespace.
+    for server_id in servers:
+        # Skip servers that are not running.
+        dashboard = dashboarder._dashboards.get(server_id)
+        if dashboard is None:
+            continue
+
+        # Remove only our own registration -- a same-ID card from another
+        # option buffer must survive.
+        entry = dashboard.cards.get(card_id) if card_id else None
+        if entry is not None and entry.option_buffer_name == option_buffer.name:
+            del dashboard.cards[card_id]
+
+    # Guard that a card ID is present -- without one there is nothing to announce.
+    if not card_id:
         return
 
     # Build the remove_card event payload.
@@ -1115,6 +1188,111 @@ async def _after_drop_dashboard_card(
 
         # Broadcast the remove_card event to the target dashboard.
         await _broadcast_to_dashboard(dashboarder, event, server_id)
+
+
+async def _after_update_dashboard_card(
+    dashboarder: Dashboarder,
+    old_option_buffer: Buffer,
+    new_option_buffer: Buffer,
+    args: dict[str, Any],
+) -> None:
+    """Called after a dashboard card option buffer is updated.
+
+    Reconcile the per-dashboard registries with the new config: unregister
+    the old identity where it no longer applies, register the new one, and
+    broadcast remove_card/create_card so browsers reflect id, servers, and
+    template changes.
+    """
+    # Parse the old and new configs -- the old may be empty or unreadable.
+    old_config = _parse_card_config(old_option_buffer) or {}
+    new_config = _parse_card_config(new_option_buffer)
+    if new_config is None:
+        return
+
+    # Extract both identities: card ID and servers before and after the update.
+    old_id = old_config.get("id")
+    new_id = new_config.get("id")
+    old_servers: list[str] = old_config.get("servers", [])
+    new_servers: list[str] = new_config.get("servers", [])
+
+    # Guard that the new identity is complete -- enforced by the before hook.
+    if not new_id:
+        return
+
+    # Unregister the old identity everywhere it no longer applies and tell
+    # the browsers to tear the stale card layer down.
+    for server_id in old_servers:
+        # Skip servers that are not running.
+        dashboard = dashboarder._dashboards.get(server_id)
+        if dashboard is None:
+            continue
+
+        # Remove only our own registration.
+        entry = dashboard.cards.get(old_id) if old_id else None
+        if entry is None or entry.option_buffer_name != new_option_buffer.name:
+            continue
+
+        # Unregister when the dashboard left the servers list or the ID changed.
+        if server_id not in new_servers or old_id != new_id:
+            del dashboard.cards[old_id]
+            await _broadcast_to_dashboard(dashboarder, {"event": "remove_card", "id": old_id}, server_id)
+
+    # Migrate the template hooks when the card points at a different template,
+    # keyed by the option buffer name -- globally unique, unlike the card ID.
+    old_template_name = old_config.get("template")
+    new_template_name = new_config.get("template")
+    if old_template_name != new_template_name:
+        # Unregister the hooks from the old template buffer.
+        old_template_buffer = dashboarder.get_buffer(old_template_name) if old_template_name else None
+        if old_template_buffer is not None:
+            old_template_buffer.unregister_hook(
+                HookPoint.AFTER_UPDATE_BUFFER,
+                f"_dashboard_card_template_refresh_{new_option_buffer.name}",
+            )
+            old_template_buffer.unregister_hook(
+                HookPoint.BEFORE_DROP_BUFFER,
+                f"_dashboard_card_template_guard_{new_option_buffer.name}",
+            )
+
+        # Register the hooks on the new template buffer.
+        new_template_buffer = dashboarder.get_buffer(new_template_name) if new_template_name else None
+        if new_template_buffer is not None:
+            new_template_buffer.register_hook(
+                HookPoint.AFTER_UPDATE_BUFFER,
+                f"_dashboard_card_template_refresh_{new_option_buffer.name}",
+                _after_update_card_template,
+            )
+            new_template_buffer.register_hook(
+                HookPoint.BEFORE_DROP_BUFFER,
+                f"_dashboard_card_template_guard_{new_option_buffer.name}",
+                _before_drop_card_template,
+            )
+
+    # Register the new identity and announce it where it is new or changed.
+    for server_id in new_servers:
+        # Skip servers that are not running.
+        dashboard = dashboarder._dashboards.get(server_id)
+        if dashboard is None:
+            continue
+
+        # Register the updated config under the new ID.
+        dashboard.cards[new_id] = CardEntry(card_id=new_id, option_buffer_name=new_option_buffer.name, config=new_config)
+
+        # Announce when the dashboard is new in the servers list, the ID
+        # changed, or the template changed -- the browser layer must rebuild.
+        if server_id in old_servers and old_id == new_id and old_config.get("template") == new_config.get("template"):
+            continue
+
+        # Remove the stale layer first -- a no-op when the browser has none.
+        await _broadcast_to_dashboard(dashboarder, {"event": "remove_card", "id": new_id}, server_id)
+
+        # Broadcast the create_card event with fresh template content and payload.
+        origin_name = _origin_name_from_option_buffer_name(new_option_buffer.name)
+        if origin_name is None:
+            continue
+        event = _create_card_event(dashboarder, new_id, new_config.get("template"), origin_name)
+        if event is not None:
+            await _broadcast_to_dashboard(dashboarder, event, server_id)
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -1358,6 +1536,13 @@ class Dashboarder(FunctionCaller, AgenticObject):
             "dashboarder_validate_card_update",
             _DASHBOARD_CARD_OPTION_BUFFER_PATTERN,
             lambda db, _, buf, args: _before_create_dashboard_card(db, buf, args),
+            apply_to_existing=True,
+        )
+        self.register_buffer_pattern_hook(
+            HookPoint.AFTER_UPDATE_BUFFER,
+            "dashboarder_reconcile_card_update",
+            _DASHBOARD_CARD_OPTION_BUFFER_PATTERN,
+            _after_update_dashboard_card,
             apply_to_existing=True,
         )
         self.register_buffer_pattern_hook(
