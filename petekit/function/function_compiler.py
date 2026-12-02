@@ -75,6 +75,11 @@ re-compilation. If the new signature is incompatible with existing callers the u
 is rejected. The function must not be renamed — the name in the source must match the
 registered name.
 
+A rejected update is not a dead end. To change the signature or the name anyway,
+drop the `[python]` option buffer, then edit the source, then recreate the option
+buffer to re-register the function. Every consumer of the old function (hooks and
+anything holding a reference to it) is stale afterwards and must be recreated as well.
+
 ## Drop a function
 
 Drop the `[python]` option buffer. The function is unregistered. Active `CallableRef`
@@ -637,7 +642,15 @@ async def _before_update_code_option(
     # Reject the update when the function name in the source differs from the persisted one.
     old_func_name = old_config.get("function_name")
     if old_func_name is not None and old_func_name != func_name:
-        return f"[_before_update_code_option] renaming functions is not allowed ('{old_func_name}' -> '{func_name}')"
+        # Name the concrete recovery: tear down, edit, re-register -- every
+        # consumer of the old callable turns stale and must be recreated.
+        return (
+            f"[_before_update_code_option] renaming functions is not allowed ('{old_func_name}' -> '{func_name}') "
+            f"-- to rename it anyway, drop the option buffer '{new_buffer.name}', then change "
+            f"the name in the source buffer '{origin_name}', then recreate the option "
+            f"buffer to re-register the function. Every consumer of the old function (hooks and "
+            f"anything holding a reference to it) is stale afterwards and must be recreated as well"
+        )
 
     # Run the configurable code checks -- errors reject the update, warnings
     # are held back until the result-surfacing infrastructure exists.
@@ -743,7 +756,16 @@ async def _before_update_code(
 
     # Reject when the new source defines a function with a different name.
     if new_func_name != func_name:
-        return f"[_before_update_code] renaming functions is not allowed ('{func_name}' -> '{new_func_name}')"
+        # Name the concrete recovery: tear down, edit, re-register -- every
+        # consumer of the old callable turns stale and must be recreated.
+        option_buffer_name = f"{new_buffer.name}{_CODE_BUFFER_SUFFIX}"
+        return (
+            f"[_before_update_code] renaming functions is not allowed ('{func_name}' -> '{new_func_name}') "
+            f"-- to rename it anyway, drop the option buffer '{option_buffer_name}', then change "
+            f"the name in the source buffer '{new_buffer.name}', then recreate the option "
+            f"buffer to re-register the function. Every consumer of the old function (hooks and "
+            f"anything holding a reference to it) is stale afterwards and must be recreated as well"
+        )
 
     # Get the signature of the currently registered callable.
     wrapper = compiler._callables.get(func_name)
@@ -754,7 +776,16 @@ async def _before_update_code(
     # Check that the new signature is compatible with the registered callable.
     compatible_error = _check_signatures_compatible(old_sig, new_sig)
     if compatible_error is not None:
-        return f"[_before_update_code] function '{func_name}' signature incompatible: {compatible_error}"
+        # Name the concrete recovery: tear down, edit, re-register -- every
+        # consumer of the old callable turns stale and must be recreated.
+        option_buffer_name = f"{new_buffer.name}{_CODE_BUFFER_SUFFIX}"
+        return (
+            f"[_before_update_code] function '{func_name}' signature incompatible: {compatible_error} "
+            f"-- to change it anyway, drop the option buffer '{option_buffer_name}', then change "
+            f"the signature in the source buffer '{new_buffer.name}', then recreate the option "
+            f"buffer to re-register the function. Every consumer of the old function (hooks and "
+            f"anything holding a reference to it) is stale afterwards and must be recreated as well"
+        )
 
     # Run the configurable code checks -- errors reject the update, warnings
     # are held back until the result-surfacing infrastructure exists.

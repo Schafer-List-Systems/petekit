@@ -242,6 +242,66 @@ class TestFunctionCompilerBasic:
         assert await mul_entry["callable"](2, 3) == 6
 
 
+class TestSignatureFreezeHint:
+    """The signature-freeze rejection names the concrete recovery path."""
+
+    async def test_incompatible_signature_error_carries_recovery_hint(self, fc):
+        # An incompatible source update is rejected -- the error must guide
+        # the agent through the teardown-and-rebuild recovery.
+        await fc.create_buffer("calc.py", text="def calc(a, b):\n    return a + b\n")
+        created = await fc.create_buffer("calc.py[python]", text="{}")
+        assert created["ok"]
+
+        changed = await fc.create_buffer(
+            "calc.py", text="def calc(a, b, c):\n    return a + b + c\n", overwrite=True
+        )
+
+        assert not changed["ok"]
+        assert "signature incompatible" in changed["error"]
+        assert "drop the option buffer 'calc.py[python]'" in changed["error"]
+        assert "recreate the option buffer" in changed["error"]
+        assert "stale" in changed["error"]
+
+        # The freeze still holds -- the old function is untouched.
+        assert fc.has_function("calc")
+        entry = fc.get_function("calc")
+        assert len(inspect.signature(entry["callable"]).parameters) == 2
+
+    async def test_rename_error_carries_recovery_hint(self, fc):
+        # The rename rejection carries the same teardown-and-rebuild guidance.
+        await fc.create_buffer("calc.py", text="def calc(a, b):\n    return a + b\n")
+        created = await fc.create_buffer("calc.py[python]", text="{}")
+        assert created["ok"]
+
+        renamed = await fc.create_buffer(
+            "calc.py", text="def calculate(a, b):\n    return a + b\n", overwrite=True
+        )
+
+        assert not renamed["ok"]
+        assert "renaming functions is not allowed" in renamed["error"]
+        assert "drop the option buffer 'calc.py[python]'" in renamed["error"]
+        assert "recreate the option buffer" in renamed["error"]
+        assert "stale" in renamed["error"]
+        assert fc.has_function("calc")
+
+    async def test_option_buffer_rename_error_carries_recovery_hint(self, fc):
+        # The option-buffer update path rejects a rename the same way --
+        # the source here bypassed the origin guard, the inconsistent state
+        # a historical store can hold.
+        await fc.create_buffer("calc.py", text="def calc(a, b):\n    return a + b\n")
+        created = await fc.create_buffer("calc.py[python]", text="{}")
+        assert created["ok"]
+
+        fc._create_buffer("calc.py", text="def calculate(a, b):\n    return a + b\n")
+        touched = await fc.create_buffer("calc.py[python]", text="{}", overwrite=True)
+
+        assert not touched["ok"]
+        assert "renaming functions is not allowed" in touched["error"]
+        assert "drop the option buffer 'calc.py[python]'" in touched["error"]
+        assert "recreate the option buffer" in touched["error"]
+        assert "stale" in touched["error"]
+
+
 class TestFunctionCompilerErrors:
     """Error handling for invalid source code."""
 
