@@ -203,7 +203,7 @@ def _make_dispatch(
     ) -> str | None:
         # Call route_dispatch_batch and catch errors to the log rather than propagating.
         try:
-            return await route_dispatch_batch(buffer_manager, old_buffer, new_buffer, table_name)
+            return await route_dispatch_batch(buffer_manager, old_buffer, new_buffer, table_name, args)
         except Exception as e:
             buffer_manager.write_buffer(_LOG_BUFFER, f"ROUTING ERROR: {e}")
             return None
@@ -243,12 +243,16 @@ async def after_create_routing_table(
         _make_dispatch(table_name),
     )
 
-    # Create the default fallthrough stream buffer.
+    # Create the default fallthrough stream buffer if and only if it does not
+    # exist yet. The stream persists across restarts and carries history that
+    # must survive a routing table re-creation -- overwriting an existing
+    # fallthrough is exactly what the stream's append-only guard forbids.
     # The agent can override this via the "fallthrough" key in the routing table JSON.
     default_fallthrough_name = _fallthrough_name(origin_name, table_name)
-    create_result = await processor.create_stream_buffer(default_fallthrough_name, text="")
-    if not create_result.get("ok"):
-        _logger.error(f"[after_create_routing_table] failed to create fallthrough '{default_fallthrough_name}': {create_result.get('error')}")
+    if processor.get_buffer(default_fallthrough_name) is None:
+        create_result = await processor.create_stream_buffer(default_fallthrough_name, text="")
+        if not create_result.get("ok"):
+            _logger.error(f"[after_create_routing_table] failed to create fallthrough '{default_fallthrough_name}': {create_result.get('error')}")
 
 
 def before_update_routing_table(
@@ -428,6 +432,7 @@ async def route_dispatch_batch(
     old_buffer: Buffer,
     new_buffer: Buffer,
     table_name: str,
+    args: dict[str, Any] | None = None,
 ) -> str | None:
     """Evaluate routing conditions against newly appended text and dispatch to the matched output.
 
@@ -448,18 +453,30 @@ async def route_dispatch_batch(
             processor,
             f"ROUTING ERROR: {option_buffer_name} is not valid JSON"
         )
-        
+
         return None
+
+    # New lines: stream updates publish the exact appended lines through the
+    # update args -- the window cuts old lines from the front, so a count-based
+    # slice is wrong once a stream exceeded its window. Buffers without the
+    # append-only guard fall back to the count-based slice.
+    appended = args.get("_stream_appended_lines") if isinstance(args, dict) else None
+    if appended is None:
+        appended = new_buffer.lines[len(old_buffer.lines) - 1:]
 
     # Decide between per-line or batch dispatch based on the route_lines config.
     if config.get("route_lines", True):
-        # Dispatch each new buffer entry through the routing table individually.
-        for entry in new_buffer.lines[len(old_buffer.lines)-1:]:
+        # Dispatch each appended entry through the routing table individually.
+        for entry in appended:
             if entry.data:
                 await route_dispatch(processor, config, new_buffer.name, table_name, f"{entry.data}\n")
     else:
-        # Collect the full appended text as one batch and dispatch it.
-        appended_text = new_buffer.get_text(start=len(old_buffer)-1)
+        # Collect the full appended text as one batch and dispatch it. The
+        # published entries carry the in-progress tail, so the join ends with
+        # the trailing newline the output stream's append-only guard requires.
+        if not appended:
+            return None
+        appended_text = "\n".join(entry.data for entry in appended)
         if not appended_text:
             return None
         await route_dispatch(processor, config, new_buffer.name, table_name, appended_text)

@@ -166,6 +166,12 @@ def _enforce_append_only(
             f"Append a trailing newline `\n` when writing to streams like '{old_buffer.name}'."
         )
 
+    # Publish the appended lines into the update args before the window cuts:
+    # the old/new boundary is exact here, and AFTER_UPDATE consumers (the
+    # routing dispatch) must see every appended line even when the window
+    # discards old ones from the front.
+    args["_stream_appended_lines"] = new_buffer.lines[len(old_buffer.lines) - 1:]
+
     # Apply the window to the proposed state — the cut drops the oldest lines
     # while the trailing in-progress line survives, keeping the stream
     # append-consistent for the next update.

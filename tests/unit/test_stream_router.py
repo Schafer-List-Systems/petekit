@@ -217,6 +217,44 @@ class TestRouteDispatch:
         assert proc.write_buffer.call_count == 1
         assert proc.write_buffer.call_args[0][0] == "output_a"
 
+    async def test_window_cut_stream_dispatches_published_lines(self):
+        """A stream past its window publishes the appended lines through the
+        update args -- the count-based slice would miss them after the cut."""
+        proc = _mock_processor_with_routing_table(
+            "t1",
+            [[["true"], "output_a"]],
+            route_lines=True,
+        )
+        old_buf = _mock_buffer("STREAM", "1\n2\n3\n")
+        new_buf = _mock_buffer("STREAM", "3\n4\n5\n")
+        # What the append-only guard publishes pre-window: every appended entry.
+        args = {"_stream_appended_lines": new_buf.lines[1:]}
+
+        await route_dispatch_batch(proc, old_buf, new_buf, "t1", args)
+
+        # The count-based slice would dispatch nothing (lines[3:] holds only
+        # the empty in-progress entry) -- the published lines are routed instead.
+        dispatched = [call[0][1] for call in proc.write_buffer.call_args_list]
+        assert dispatched == ["4\n", "5\n"]
+
+    async def test_window_cut_stream_batch_dispatches_published_lines(self):
+        proc = _mock_processor_with_routing_table(
+            "t1",
+            [[["true"], "output_a"]],
+            route_lines=False,
+        )
+        old_buf = _mock_buffer("STREAM", "1\n2\n3\n")
+        new_buf = _mock_buffer("STREAM", "3\n4\n5\n")
+        args = {"_stream_appended_lines": new_buf.lines[1:]}
+
+        await route_dispatch_batch(proc, old_buf, new_buf, "t1", args)
+
+        # The published entries carry the in-progress tail -- the batch text
+        # ends with the trailing newline the output stream's guard requires.
+        call_args = proc.write_buffer.call_args
+        assert call_args[0][0] == "output_a"
+        assert call_args[0][1] == "4\n5\n"
+
     async def test_falls_through_when_any_condition_fails_in_entry(self):
         # One condition fails — entry is skipped, falls through to output_b.
         proc = _mock_processor_with_routing_table(
@@ -430,7 +468,9 @@ class TestAfterCreateRoutingTable:
         proc = MagicMock()
         origin_mock = MagicMock()
         proc.get_buffer.side_effect = lambda name: (
-            origin_mock if name == "STREAM" else _mock_buffer(name, "{}")
+            origin_mock if name == "STREAM"
+            else None if name == "STREAM[routing_table:t1]:fallthrough"
+            else _mock_buffer(name, "{}")
         )
         # create_stream_buffer is async — use AsyncMock for assertion support.
         proc.create_stream_buffer = AsyncMock(return_value={"ok": True})
@@ -453,6 +493,32 @@ class TestAfterCreateRoutingTable:
 
         # Verify the default fallthrough stream buffer was created.
         proc.create_stream_buffer.assert_called_once_with("STREAM[routing_table:t1]:fallthrough", text="")
+
+    async def test_existing_fallthrough_is_left_untouched(self, monkeypatch):
+        """An existing fallthrough stream survives a routing table re-creation --
+        the stream persists across restarts and its history must not be overwritten."""
+        proc = MagicMock()
+        origin_mock = MagicMock()
+        fallthrough_mock = _mock_buffer("STREAM[routing_table:t1]:fallthrough", "old line\n")
+        proc.get_buffer.side_effect = lambda name: (
+            origin_mock if name == "STREAM"
+            else fallthrough_mock if name == "STREAM[routing_table:t1]:fallthrough"
+            else _mock_buffer(name, "{}")
+        )
+        proc.create_stream_buffer = AsyncMock(return_value={"ok": True})
+        buf = _mock_buffer("STREAM[routing_table:t1]", "{}")
+        errors = []
+        monkeypatch.setattr(
+            "petekit.stream.stream_router._logger",
+            MagicMock(error=errors.append),
+        )
+
+        await after_create_routing_table(proc, buf, {})
+
+        # The existing fallthrough is left alone -- no create call, no error.
+        proc.create_stream_buffer.assert_not_called()
+        assert errors == []
+        assert fallthrough_mock.get_text() == "old line\n"
 
 
 # -------------------------------------------------------------------------------------------------------------------- #

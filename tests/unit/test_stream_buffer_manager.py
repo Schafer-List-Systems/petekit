@@ -11,6 +11,7 @@ from peteos.engine import Runner
 
 from petekit.stream.stream_buffer_manager import StreamBufferManager, _resolve_time
 from petekit.text.buffer import BufferEntry
+from petekit.text.buffer_manager import HookPoint
 
 
 @pytest.fixture
@@ -147,6 +148,52 @@ class TestAppendOnly:
         result = await sbm.edit_buffer("events", "new", "rewritten")
         assert not result["ok"]
         assert "append-only" in result["error"]
+
+
+class TestAppendedLinesPublication:
+    """The append-only guard publishes the exact appended lines into the update
+    args before the window cuts -- AFTER_UPDATE consumers (the routing dispatch)
+    must see every appended line even when the window discards old ones."""
+
+    async def test_publication_happens_before_the_window_cut(self, sbm):
+        await sbm.create_buffer("s5", text="1\n2\n3\n4\n5\n")
+        await sbm.create_buffer("s5[stream]", text='{"window": 5}')
+
+        captured = []
+        buf = sbm.get_buffer("s5")
+
+        async def capture(buffer_manager, old_buffer, new_buffer, args):
+            captured.append(args.get("_stream_appended_lines"))
+
+        buf.register_hook(HookPoint.AFTER_UPDATE_BUFFER, "capture", capture)
+
+        # The append of three lines pushes three old lines out of the window --
+        # the published lines still name every appended entry, and they are the
+        # tail entries of the committed buffer.
+        await sbm.write_buffer("s5", "6\n7\n8\n")
+
+        assert len(captured) == 1
+        assert [entry.data for entry in captured[0]] == ["6", "7", "8", ""]
+        assert [entry.data for entry in buf.lines[-5:]] == ["5", "6", "7", "8", ""]
+
+    async def test_publication_names_lines_the_window_discarded(self, sbm):
+        await sbm.create_buffer("s5", text="1\n2\n3\n4\n5\n")
+        await sbm.create_buffer("s5[stream]", text='{"window": 5}')
+
+        captured = []
+        buf = sbm.get_buffer("s5")
+
+        async def capture(buffer_manager, old_buffer, new_buffer, args):
+            captured.append(args.get("_stream_appended_lines"))
+
+        buf.register_hook(HookPoint.AFTER_UPDATE_BUFFER, "capture", capture)
+
+        await sbm.write_buffer("s5", "6\n7\n8\n9\n10\n")
+
+        # The append exceeded the window: line 6 is already discarded from
+        # storage, but the publication still names every appended line.
+        assert [entry.data for entry in captured[0]] == ["6", "7", "8", "9", "10", ""]
+        assert "6" not in [entry.data for entry in buf.lines]
 
 
 class TestTimeBasedReading:
