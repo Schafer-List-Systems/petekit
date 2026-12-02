@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import shutil
 import sys
 
 import pytest
+from fastapi.responses import PlainTextResponse
 
 sys.path.insert(0, "/home/frygge/projects/AIOS/peteos-kit")
 sys.path.insert(0, "/home/frygge/projects/AIOS/private/petekit/src/peteos/peteos")
 
+from petekit.connectivity.web_server import create_server, get_server, unregister_server
 from petekit.text.web_scraper import WebScraper
 
 SAMPLE_HTML = "<html><body><a href='http://x'>link text</a><div>hello</div></body></html>"
+
+
+def _chrome_available() -> bool:
+    return any(shutil.which(binary) for binary in ("google-chrome", "chromium-browser", "chromium"))
 
 
 @pytest.fixture
@@ -178,3 +186,105 @@ class TestWebSelectCss:
 
         assert result["ok"]
         assert result["found"] is False
+
+
+class TestHttpStatusSurfacing:
+    """HTTP error statuses reach the agent as errors -- for the fetch via
+    httpx and, via the DevTools Protocol, for the render through Chrome."""
+
+    @pytest.fixture
+    async def test_server(self):
+        result = await create_server(name="scraper-status-test", port=0, host="127.0.0.1")
+        assert result is None
+        web = get_server("scraper-status-test")
+        port = web.config.server.servers[0].sockets[0].getsockname()[1]
+
+        async def ok_page() -> PlainTextResponse:
+            return PlainTextResponse("<html><body><p>scraper-ok-marker</p></body></html>", media_type="text/html")
+
+        async def unauthorized() -> PlainTextResponse:
+            return PlainTextResponse("<html><body>please log in</body></html>", status_code=401)
+
+        async def forbidden() -> PlainTextResponse:
+            return PlainTextResponse("<html><body>forbidden</body></html>", status_code=403)
+
+        async def auth_challenge() -> PlainTextResponse:
+            # A 401 with a WWW-Authenticate challenge -- headless Chrome
+            # stalls in its auth-required state instead of completing.
+            return PlainTextResponse(
+                "<html><body>credentials required</body></html>",
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="scraper-test"'},
+            )
+
+        assert await web.mount_get("/ok", ok_page) is None
+        assert await web.mount_get("/unauthorized", unauthorized) is None
+        assert await web.mount_get("/forbidden", forbidden) is None
+        assert await web.mount_get("/auth-challenge", auth_challenge) is None
+
+        yield port
+
+        stop_error = await web.stop()
+        assert stop_error is None
+        await unregister_server("scraper-status-test")
+
+    async def test_load_raw_reports_http_error_status(self, scraper, test_server):
+        url = f"http://127.0.0.1:{test_server}/unauthorized"
+
+        # The tool runs its blocking fetch off the event loop -- the same loop
+        # this test server lives on -- so the request can be answered at all.
+        result = await scraper.web_load_raw(url, timeout=15)
+
+        assert not result["ok"]
+        assert "401" in result["error"]
+
+    async def test_render_reports_http_error_status(self, scraper, test_server):
+        if not _chrome_available():
+            pytest.skip("no Chrome binary available")
+
+        url = f"http://127.0.0.1:{test_server}/unauthorized"
+
+        result = await scraper.web_render(url, timeout=60)
+
+        assert not result["ok"]
+        assert "401" in result["error"]
+        assert scraper.get_buffer(f"web:render#{url}") is None
+
+    async def test_render_reports_forbidden_status(self, scraper, test_server):
+        if not _chrome_available():
+            pytest.skip("no Chrome binary available")
+
+        url = f"http://127.0.0.1:{test_server}/forbidden"
+
+        result = await scraper.web_render(url, timeout=60)
+
+        assert not result["ok"]
+        assert "403" in result["error"]
+
+    async def test_render_reports_auth_challenge(self, scraper, test_server):
+        """A 401 auth challenge stalls headless Chrome -- it must surface as
+        the server's rejection, not as a timeout."""
+        if not _chrome_available():
+            pytest.skip("no Chrome binary available")
+
+        url = f"http://127.0.0.1:{test_server}/auth-challenge"
+
+        result = await scraper.web_render(url, timeout=60)
+
+        assert not result["ok"]
+        assert "401" in result["error"]
+        assert "authentication" in result["error"]
+        assert scraper.get_buffer(f"web:render#{url}") is None
+
+    async def test_render_success_stores_page(self, scraper, test_server):
+        if not _chrome_available():
+            pytest.skip("no Chrome binary available")
+
+        url = f"http://127.0.0.1:{test_server}/ok"
+
+        result = await scraper.web_render(url, timeout=60)
+
+        assert result["ok"]
+        buf = scraper.get_buffer(f"web:render#{url}")
+        assert buf is not None
+        assert "scraper-ok-marker" in buf.get_text()

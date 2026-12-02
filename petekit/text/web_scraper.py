@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from pathlib import Path
 
 from bs4 import BeautifulSoup
@@ -43,8 +45,11 @@ class WebScraper(BufferManager, AgenticObject):
         if not url.startswith(("http://", "https://")):
             return {"ok": False, "error": "URL must start with http:// or https://."}
 
-        # Action: fetch the raw HTML and format it for buffer storage.
-        html = _fetch_html(url, timeout=timeout)
+        # Action: fetch the raw HTML and format it for buffer storage. The
+        # fetch is a blocking HTTP call -- run it off the event loop so the
+        # loop stays free to serve other clients (e.g. the web server that
+        # hosts the dashboards) while this tool waits.
+        html = await asyncio.to_thread(_fetch_html, url, timeout=timeout)
         if html.startswith("Error"):
             return {"ok": False, "error": html}
         formatted = _format_for_buffer(html)
@@ -62,7 +67,13 @@ class WebScraper(BufferManager, AgenticObject):
             return {"ok": False, "error": "URL must start with http:// or https://."}
 
         # Action: render via headless Chrome and format for buffer storage.
-        html = _render_chrome(url, timeout=timeout)
+        # The render is a blocking call (subprocess plus a synchronous CDP
+        # session) -- run it off the event loop so the loop stays free to
+        # serve other clients (e.g. the web server that hosts the dashboards)
+        # while Chrome waits for the page. Blocking the loop here deadlocks
+        # renders of pages served by this very process: Chrome waits for a
+        # response the blocked server cannot send.
+        html = await asyncio.to_thread(_render_chrome, url, timeout=timeout)
         if html.startswith("Error"):
             return {"ok": False, "error": html}
         formatted = _format_for_buffer(html)
