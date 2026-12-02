@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import uuid
@@ -77,3 +78,35 @@ class TestJobGuards:
 
         assert not result["ok"]
         assert "bogus" in result["error"]
+
+
+class TestRearmCancelsStaleTask:
+    """Editing a trigger option buffer rearms by cancelling the sleeping task --
+    the stale task must not fire at its old deadline, and must not duplicate
+    the job by rearming itself."""
+
+    async def test_edited_timer_does_not_fire_at_the_stale_time(self, croner):
+        # A repeating timer with a short period is edited to a long period:
+        # the orphaned stale task would fire within the old period.
+        fires = []
+
+        async def count_action(buffer_name):
+            fires.append("fired")
+            return "fired"
+
+        await croner.register_function(count_action)
+        await croner.create_buffer("origin", text="data")
+        await croner.create_buffer(
+            "origin[timer]",
+            text='{"name": "count_action", "timer": 0.3, "repeat": true, "kwargs": {}}',
+        )
+        await asyncio.sleep(0.5)
+        fires.clear()
+
+        await croner.create_buffer(
+            "origin[timer]",
+            text='{"name": "count_action", "timer": 10, "repeat": true, "kwargs": {}}',
+            overwrite=True,
+        )
+        await asyncio.sleep(1.0)
+        assert fires == []

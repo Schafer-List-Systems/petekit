@@ -422,6 +422,23 @@ async def _wait_for(croner: Croner, job: _Timer | _Alarm | _Schedule | _Event) -
             job.task = None
 
 
+def _start_job_task(croner: Croner, job: _Timer | _Alarm | _Schedule | _Event, timeout: float) -> None:
+    """Cancel the job's sleeping task and start a fresh one with the given timeout.
+
+    Cancelling first prevents orphaned tasks: an overwritten task keeps
+    sleeping, fires at the stale time, and rearms itself into a duplicate
+    that fires every period. The CancelledError guard in _wait_for skips the
+    state reset when the cancelled task is no longer the tracked one.
+    """
+    # Cancel the sleeping task so it cannot fire at the stale time.
+    if job.task is not None:
+        job.task.cancel()
+
+    # Assign the timeout and schedule the fresh event loop task.
+    job.timeout = timeout
+    job.task = asyncio.create_task(_wait_for(croner, job))
+
+
 def _rearm_timer(
     croner: Croner,
     job: _Timer,
@@ -441,9 +458,8 @@ def _rearm_timer(
     if not isinstance(interval_or_error, float):
         return interval_or_error
 
-    # Assign the interval timeout and schedule the event loop as a new task.
-    job.timeout = interval_or_error
-    job.task = asyncio.create_task(_wait_for(croner, job))
+    # Cancel any sleeping task and start a fresh one with the new interval.
+    _start_job_task(croner, job, interval_or_error)
 
 
 def _rearm_alarm(
@@ -465,9 +481,8 @@ def _rearm_alarm(
     if not isinstance(timeout_or_error, float):
         return timeout_or_error
 
-    # Assign the timeout and schedule the event loop as a new task.
-    job.timeout = timeout_or_error
-    job.task = asyncio.create_task(_wait_for(croner, job))
+    # Cancel any sleeping task and start a fresh one with the new timeout.
+    _start_job_task(croner, job, timeout_or_error)
 
 
 def _rearm_schedule(
@@ -489,9 +504,8 @@ def _rearm_schedule(
     if not isinstance(timeout_or_error, float):
         return timeout_or_error
 
-    # Assign the timeout and schedule the event loop as a new task.
-    job.timeout = timeout_or_error
-    job.task = asyncio.create_task(_wait_for(croner, job))
+    # Cancel any sleeping task and start a fresh one with the new timeout.
+    _start_job_task(croner, job, timeout_or_error)
 
 
 def _rearm_event(
@@ -513,9 +527,8 @@ def _rearm_event(
     if not isinstance(timeout_or_error, float):
         return timeout_or_error
 
-    # Assign the timeout and schedule the event loop as a new task.
-    job.timeout = timeout_or_error
-    job.task = asyncio.create_task(_wait_for(croner, job))
+    # Cancel any sleeping task and start a fresh one with the new timeout.
+    _start_job_task(croner, job, timeout_or_error)
 
 
 def _dispatch_rearm(
