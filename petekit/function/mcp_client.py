@@ -75,6 +75,12 @@ Optional headers for URL mode:
   on explicit user request; the connection logs a warning while disabled.
   Changing `verify_ssl` while the connection is active reconnects it.
 
+- `mode` --  optional; the protocol negotiation policy. `auto` (the default)
+  probes the server with `server/discover` before the handshake -- legacy
+  servers that do not answer the probe add a connect-time wait and
+  validation warnings. Set `legacy` to go straight to the `initialize`
+  handshake.
+
 #### Command mode — stdio (subprocess)
 
 ```json
@@ -147,6 +153,11 @@ The config and status buffers remain; the status buffer is updated to
 Set `active` to `true` in `mcp:<name>:config` to open the connection again.
 The status buffer is updated to `"status": "connected"` and all tools,
 resources, and prompts are re-registered.
+
+MCPClient logs diagnostics to the log channel `log/mcp_client` -- errors,
+warnings, and connection lifecycle events. The channel's behavior (severity
+threshold, agent alerts, terminal mirror) is configured on
+`log/mcp_client[log]`; see `doc:logohr`.
 """
 
 
@@ -331,15 +342,15 @@ async def _open_mcp_client(
                 await mcp_client.log("mcp_client", "warning", f"connection '{name}' has SSL certificate verification disabled (verify_ssl=false)")
 
             await http_client.__aenter__()
-            client = Client(streamable_http_client(url, http_client=http_client))
+            client = Client(streamable_http_client(url, http_client=http_client), mode=config.get("mode", "auto"))
         else:
-            client = Client(url)
+            client = Client(url, mode=config.get("mode", "auto"))
     else:
         # Command mode — stdio (subprocess); construct with StdioServerParameters.
         command = config["command"]
         args = config.get("args", [])
         params = StdioServerParameters(command=command, args=args)
-        client = Client(params)
+        client = Client(params, mode=config.get("mode", "auto"))
 
     # Log the lifecycle event so the agent's log stream tells the connection story.
     await mcp_client.log("mcp_client", "info", f"connection '{name}' opening")
@@ -359,6 +370,13 @@ async def _open_mcp_client(
                 pass
         raise
     mcp_client._connections[name] = _ConnectionContext(client, client.session, http_client)
+
+    # Attribute the negotiation outcome to the connection -- a legacy server
+    # that rejects the protocol probe would otherwise stay anonymous when its
+    # own stderr explains the fallback.
+    session = client.session
+    if getattr(session, "initialize_result", None) is not None and getattr(session, "discover_result", None) is None:
+        await mcp_client.log("mcp_client", "warning", f"connection '{name}': legacy server -- protocol probe rejected, initialize handshake used")
 
     # List available tools, resources, and prompts from the connected MCP server.
     caps = client.server_capabilities
@@ -737,6 +755,17 @@ async def _before_update_config(
         # TLS verification only applies to HTTP transports; reject it in command mode.
         if not has_url:
             return "config 'verify_ssl' is only valid with 'url'"
+
+    # Validate mode: the protocol negotiation policy -- 'auto' probes
+    # server/discover before the handshake, 'legacy' goes straight to
+    # initialize. Legacy servers that answer the probe with validation
+    # noise should set 'legacy' to skip the connect-time wait.
+    if "mode" in config:
+        mode = config.get("mode")
+
+        # Reject when mode is not a known negotiation policy.
+        if mode not in ("auto", "legacy"):
+            return "config 'mode' must be 'auto' or 'legacy'"
 
     # Require the active field as a boolean.
     if "active" not in config or not isinstance(config.get("active"), bool):

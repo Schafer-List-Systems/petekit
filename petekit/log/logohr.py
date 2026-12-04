@@ -31,8 +31,9 @@ _STDLIB_LEVELS = {
     "critical": logging.CRITICAL,
 }
 
-# Defaults for the [log] option buffer configuration.
-_DEFAULT_CONFIG = {"severity": "debug", "alert": None, "terminal": False}
+# Defaults for the [log] option buffer configuration -- layered under every
+# channel's own config, so a key the buffer omits still governs.
+_DEFAULT_CONFIG = {"severity": "warning", "alert": "error", "terminal": True}
 
 _LOGOHR_DOC = """\
 ## Log Channels
@@ -77,20 +78,24 @@ def _log_buffer_name(channel: str) -> str:
 
 
 def _log_config(buffer_manager: StreamBufferManager, channel: str) -> dict[str, Any]:
-    """Return the parsed [log] option buffer content for a channel, or an empty dict."""
+    """Return the channel's config layered over _DEFAULT_CONFIG.
+
+    The buffer's own keys win -- an absent, empty, or invalid buffer means
+    the defaults govern untouched.
+    """
     # Locate the [log] option buffer -- an absent option means no configuration.
     option_buffer = buffer_manager.get_buffer(f"{_log_buffer_name(channel)}[{_LOG_OPTION_SUFFIX}]")
     if option_buffer is None:
-        return {}
+        return dict(_DEFAULT_CONFIG)
 
     # Parse the content -- empty or invalid JSON means no configuration (all defaults).
     try:
         config = json.loads(option_buffer.get_text())
     except json.JSONDecodeError:
-        return {}
+        return dict(_DEFAULT_CONFIG)
 
     # Non-object content cannot carry configuration -- treat it as absent.
-    return config if isinstance(config, dict) else {}
+    return {**_DEFAULT_CONFIG, **config} if isinstance(config, dict) else dict(_DEFAULT_CONFIG)
 
 
 def _guard_log_option(
@@ -270,7 +275,8 @@ class Logohr(StreamBufferManager):
         target = thread or config.get("thread") or self.get_current_thread_id()
         if target is None:
             _logger.error(
-                f"[log] alert on channel '{channel}' has no resolvable thread -- not delivered"
+                f"[log] alert on channel '{channel}' has no resolvable thread -- not delivered: "
+                f"{severity.upper()}: {message} -- the entry is recorded in '{buffer_name}'"
             )
             return
 

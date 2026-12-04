@@ -102,6 +102,10 @@ attachment — before the send is allowed to proceed. Every modification to
 a part requires another review of that part. This prevents you from
 accidentally sending emails with mistakes or errors. Review the parts
 thoroughly! Sending an email can NOT be undone!
+
+Mailer logs diagnostics to the log channel `log/mailer` -- errors, warnings,
+and lifecycle events. The channel's behavior (severity threshold, agent
+alerts, terminal mirror) is configured on `log/mailer[log]`; see `doc:logohr`.
 """
 
 

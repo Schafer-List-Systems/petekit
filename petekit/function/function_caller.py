@@ -43,6 +43,31 @@ async def _spill_to_buffer(caller, value: Any) -> str:
     return buf_name
 
 
+_FUNCTION_CALLER_DOC_BUFFER = "doc:function_caller"
+
+_FUNCTION_CALLER_DOC = """\
+## FunctionCaller
+
+FunctionCaller calls registered functions by name: `call_function(name, kwargs)`
+resolves `name` in the function manager and invokes it with the given keyword
+arguments.
+
+- Unknown argument names and missing required arguments are rejected before
+  the function runs -- the error names the argument.
+- Awaitable functions are awaited; the result is the awaited value.
+- Results up to 8000 chars are returned inline as `result`; larger results
+  are spilled to a temporary buffer `tmp:call:<id>` and returned as
+  `result_buffer` -- read that buffer to obtain the value.
+
+Functions are registered through the function manager -- see `doc:function_manager`.
+
+FunctionCaller logs diagnostics to the log channel `log/function_caller` --
+errors, warnings, and invocation lifecycle events. The channel's behavior
+(severity threshold, agent alerts, terminal mirror) is configured on
+`log/function_caller[log]`; see `doc:logohr`.
+"""
+
+
 class FunctionCaller(Logohr, FunctionManager, AgenticObject):
     """I can call registered functions by name.
     Large results are spilled to a temporary result buffer instead of being returned inline."""
@@ -50,6 +75,9 @@ class FunctionCaller(Logohr, FunctionManager, AgenticObject):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._function_call_id_counter: int = 0
+
+        # Seed the doc buffer with the module documentation.
+        self._create_buffer(_FUNCTION_CALLER_DOC_BUFFER, text=_FUNCTION_CALLER_DOC)
 
     @tool
     async def call_function(

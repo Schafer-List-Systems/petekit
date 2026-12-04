@@ -101,6 +101,11 @@ references block the drop until they are released.
   "nested_functions": "off"}}`. Unlisted checks run at their default mode:
   `unawaited_async_calls` defaults to `"error"`, `recursion` and
   `nested_functions` to `"warning"`.
+
+FunctionCompiler logs diagnostics to the log channel `log/function_compiler`
+-- errors, warnings, and compilation lifecycle events. The channel's
+behavior (severity threshold, agent alerts, terminal mirror) is configured
+on `log/function_compiler[log]`; see `doc:logohr`.
 """
 
 

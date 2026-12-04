@@ -28,8 +28,7 @@ from petekit.graph.grapher import (
 )
 from petekit.text.buffer_manager import HookPoint
 from petekit.text.buffer_manager import Buffer
-from petekit.text.option_buffer_manager import _fire_action
-from petekit.text.option_buffer_manager import validate_and_prepare_action_config
+from petekit.text.action import ensure_action_doc, fire_action, validate_and_prepare_action_config
 from petekit.log.logohr import Logohr
 
 
@@ -48,6 +47,8 @@ _PETRI_DOC = f"""\
 The Petri net layer sits on top of the Grapher graph as an option buffer.
 It does NOT manage the graph structure -- that is the Grapher's job.
 Instead, the Petri net layer adds token semantics to nodes that already exist in the graph.
+The action's shape -- built-in actions, custom functions, and their
+creation-time verification -- is documented in `doc:actions`.
 
 ### Buffer Naming
 
@@ -139,6 +140,11 @@ Create the Petri net in the following order:
 
 A transition can be created as soon as the places it links to exist.
 New places can be added later -- just ensure that no existing transition references them in `consume` or `produce`.
+
+PetriNetor logs diagnostics to the log channel `log/petrinetor` -- errors,
+warnings, and lifecycle events. The channel's behavior (severity threshold,
+agent alerts, terminal mirror) is configured on `log/petrinetor[log]`; see
+`doc:logohr`.
 """
 
 
@@ -433,7 +439,7 @@ async def _fire_petri_action(petri: PetriNetor, node_name: str) -> None:
         return
 
     # Dispatch to the option buffer manager's fire_action helper.
-    await _fire_action(petri, action, node_name)
+    await fire_action(petri, action, node_name)
 
 
 async def _reduce_preplaces(petri: PetriNetor, node_name: str, petri_config: dict[str, Any]) -> bool:
@@ -914,6 +920,9 @@ class PetriNetor(Grapher, AgenticObject):
 
         # Seed the doc buffer with the module documentation.
         self._create_buffer(_PETRI_DOC_BUFFER, text=_PETRI_DOC)
+
+        # Seed the canonical actions documentation -- idempotent across hosts.
+        ensure_action_doc(self)
 
         # Register the before and after update hooks for petri-node buffers.
         self.register_buffer_pattern_hook(

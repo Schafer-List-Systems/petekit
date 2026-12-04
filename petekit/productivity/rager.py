@@ -291,6 +291,10 @@ Whenever a source buffer that matches the index's `buffer_pattern` is
 created or updated, the index is refreshed automatically -- its old
 chunks for that buffer are replaced with fresh ones. This keeps the
 index current without any background polling.
+
+Rager logs diagnostics to the log channel `log/rager` -- errors, warnings,
+and lifecycle events. The channel's behavior (severity threshold, agent
+alerts, terminal mirror) is configured on `log/rager[log]`; see `doc:logohr`.
 """
 
 

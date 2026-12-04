@@ -81,6 +81,17 @@ class TestConfigValidation:
         assert "verify_ssl" in result["error"]
         assert "boolean" in result["error"]
 
+    async def test_mode_legacy_accepted(self, client):
+        config = {"url": "https://localhost:3000", "mode": "legacy", "active": False}
+        result = await _set_config(client, "srv", config)
+        assert result["ok"]
+
+    async def test_mode_unknown_rejected(self, client):
+        config = {"url": "https://localhost:3000", "mode": "bogus", "active": False}
+        result = await _set_config(client, "srv", config)
+        assert not result["ok"]
+        assert "mode" in result["error"]
+
     async def test_verify_ssl_with_command_rejected(self, client):
         config = {
             "command": "python",

@@ -36,17 +36,27 @@ class TestGuard:
         assert "malformed JSON" in result["error"]
 
     async def test_unregistered_function_rejected(self, sbm):
+        # The verification resolves custom functions at creation time --
+        # an unregistered name is rejected before the config can arm.
         await sbm.create_buffer("data", text="v1\n")
 
-        result = await sbm.create_buffer("data[after_update]", text=json.dumps({"no_such_fn": {}}))
+        result = await sbm.create_buffer("data[after_update]", text=json.dumps({"action": {"name": "no_such_fn"}}))
 
         assert not result["ok"]
-        assert "not registered" in result["error"]
+        assert "No function named 'no_such_fn'" in result["error"]
+
+    async def test_missing_action_rejected(self, sbm):
+        await sbm.create_buffer("data", text="v1\n")
+
+        result = await sbm.create_buffer("data[after_update]", text=json.dumps({"unrelated": {}}))
+
+        assert not result["ok"]
+        assert "action is required" in result["error"]
 
     async def test_notify_without_thread_id_rejected_outside_session(self, sbm):
         await sbm.create_buffer("data", text="v1\n")
 
-        result = await sbm.create_buffer("data[after_update]", text=json.dumps({"!notify": {}}))
+        result = await sbm.create_buffer("data[after_update]", text=json.dumps({"action": {"name": "!notify"}}))
 
         assert not result["ok"]
 
@@ -54,7 +64,7 @@ class TestGuard:
 class TestNotifyReaction:
     async def test_notify_with_explicit_thread_accepted(self, sbm):
         await sbm.create_buffer("data", text="v1\n")
-        config = json.dumps({"!notify": {"persistent_thread_id": "t1"}})
+        config = json.dumps({"action": {"name": "!notify", "persistent_thread_id": "t1"}})
 
         result = await sbm.create_buffer("data[after_update]", text=config)
 
@@ -63,7 +73,7 @@ class TestNotifyReaction:
     async def test_notify_fires_on_origin_update(self, sbm):
         sbm.notify_agent = AsyncMock()
         await sbm.create_buffer("data", text="v1\n")
-        config = json.dumps({"!notify": {"persistent_thread_id": "t1"}})
+        config = json.dumps({"action": {"name": "!notify", "persistent_thread_id": "t1"}})
         await sbm.create_buffer("data[after_update]", text=config)
 
         await sbm.edit_buffer("data", old_string="v1", new_string="v2")
@@ -77,7 +87,7 @@ class TestNotifyReaction:
     async def test_notify_skips_unchanged_content(self, sbm):
         sbm.notify_agent = AsyncMock()
         await sbm.create_buffer("data", text="v1\n")
-        config = json.dumps({"!notify": {"persistent_thread_id": "t1"}})
+        config = json.dumps({"action": {"name": "!notify", "persistent_thread_id": "t1"}})
         await sbm.create_buffer("data[after_update]", text=config)
 
         # An empty write changes no content -- the notification is skipped.
@@ -87,25 +97,26 @@ class TestNotifyReaction:
 
 
 class TestTouchReaction:
-    async def test_touch_config_without_buffer_rejected(self, sbm):
+    async def test_touch_config_without_buffer_accepted(self, sbm):
+        # The target buffer is optional -- it defaults to the origin, the
+        # buffer the reaction hangs on.
         await sbm.create_buffer("source", text="s\n")
 
-        result = await sbm.create_buffer("source[after_update]", text=json.dumps({"!touch": {}}))
+        result = await sbm.create_buffer("source[after_update]", text=json.dumps({"action": {"name": "!touch"}}))
 
-        assert not result["ok"]
-        assert "'buffer'" in result["error"]
+        assert result["ok"], result
 
     async def test_touch_fires_target_hooks_without_changing_content(self, sbm):
         captured: list = []
 
-        async def record(bm, old_text: str, new_text: str, args: dict) -> None:
+        async def record(old_text: str, new_text: str) -> None:
             captured.append((old_text, new_text))
 
         await sbm.create_function("record", record)
         await sbm.create_buffer("target", text="t1\n")
-        await sbm.create_buffer("target[after_update]", text=json.dumps({"record": {}}))
+        await sbm.create_buffer("target[after_update]", text=json.dumps({"action": {"name": "record"}}))
         await sbm.create_buffer("source", text="s1\n")
-        await sbm.create_buffer("source[after_update]", text=json.dumps({"!touch": {"buffer": "target"}}))
+        await sbm.create_buffer("source[after_update]", text=json.dumps({"action": {"name": "!touch", "buffer": "target"}}))
 
         await sbm.edit_buffer("source", old_string="s1", new_string="s2")
 
@@ -114,19 +125,81 @@ class TestTouchReaction:
         assert captured[0] == ("t1\n", "t1\n")
         assert sbm.get_buffer("target").get_text() == "t1\n"
 
+    async def test_touch_list_fires_multiple_targets(self, sbm):
+        captured: list = []
+
+        async def record(buffer_name: str) -> None:
+            captured.append(buffer_name)
+
+        await sbm.create_function("record", record)
+        for name in ("target_a", "target_b"):
+            await sbm.create_buffer(name, text="x\n")
+            await sbm.create_buffer(f"{name}[after_update]", text=json.dumps({"action": {"name": "record", "buffer_name": name}}))
+        await sbm.create_buffer("source", text="s1\n")
+        await sbm.create_buffer(
+            "source[after_update]",
+            text=json.dumps({"action": [{"name": "!touch", "buffer": "target_a"}, {"name": "!touch", "buffer": "target_b"}]}),
+        )
+
+        await sbm.edit_buffer("source", old_string="s1", new_string="s2")
+
+        assert captured == ["target_a", "target_b"]
+
 
 class TestCustomFunctionReaction:
+    async def test_before_update_rejection_blocks(self, sbm):
+        async def guard(old_text: str, new_text: str):
+            if "bad" in new_text:
+                return "no bad words"
+            return None
+
+        await sbm.create_function("guard", guard)
+        await sbm.create_buffer("data", text="v1\n")
+        await sbm.create_buffer("data[before_update]", text=json.dumps({"action": {"name": "guard"}}))
+
+        result = await sbm.edit_buffer("data", old_string="v1", new_string="bad v2")
+
+        assert not result["ok"]
+        assert "no bad words" in result["error"]
+
+    async def test_before_update_false_rejects(self, sbm):
+        # The hook contract: any return that is neither None nor True is a
+        # rejection -- False denies the operation with "False" as the error.
+        async def guard(old_text: str, new_text: str):
+            return False
+
+        await sbm.create_function("guard", guard)
+        await sbm.create_buffer("data", text="v1\n")
+        await sbm.create_buffer("data[before_update]", text=json.dumps({"action": {"name": "guard"}}))
+
+        result = await sbm.edit_buffer("data", old_string="v1", new_string="v2")
+
+        assert not result["ok"]
+        assert result["error"] == "False"
+
+    async def test_before_update_true_allows(self, sbm):
+        async def guard(old_text: str, new_text: str):
+            return True
+
+        await sbm.create_function("guard", guard)
+        await sbm.create_buffer("data", text="v1\n")
+        await sbm.create_buffer("data[before_update]", text=json.dumps({"action": {"name": "guard"}}))
+
+        result = await sbm.edit_buffer("data", old_string="v1", new_string="v2")
+
+        assert result["ok"]
+
     async def test_registered_function_fires_on_update(self, sbm):
         captured: list = []
 
-        async def record(bm, old_text: str, new_text: str, args: dict) -> None:
+        async def record(old_text: str, new_text: str) -> None:
             captured.append((old_text, new_text))
 
         create_result = await sbm.create_function("record", record)
         assert create_result["ok"]
         await sbm.create_buffer("data", text="v1\n")
 
-        result = await sbm.create_buffer("data[after_update]", text=json.dumps({"record": {}}))
+        result = await sbm.create_buffer("data[after_update]", text=json.dumps({"action": {"name": "record"}}))
         assert result["ok"]
 
         await sbm.edit_buffer("data", old_string="v1", new_string="v2")
@@ -138,12 +211,12 @@ class TestCustomFunctionReaction:
     async def test_drop_option_buffer_unregisters_reaction(self, sbm):
         captured: list = []
 
-        async def record(bm, old_text: str, new_text: str, args: dict) -> None:
+        async def record(old_text: str, new_text: str) -> None:
             captured.append((old_text, new_text))
 
         await sbm.create_function("record", record)
         await sbm.create_buffer("data", text="v1\n")
-        await sbm.create_buffer("data[after_update]", text=json.dumps({"record": {}}))
+        await sbm.create_buffer("data[after_update]", text=json.dumps({"action": {"name": "record"}}))
 
         await sbm.drop_buffer("data[after_update]")
         await sbm.edit_buffer("data", old_string="v1", new_string="v3")

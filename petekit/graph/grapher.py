@@ -76,6 +76,10 @@ sets on every update and reconciles the in-memory graph accordingly.
 
 Drop the `<node-name>{_GRAPHER_NODE_SUFFIX}` buffer to remove the node and unlink all its edges from
 both sides (outgoing to successors and incoming from predecessors).
+
+Grapher logs diagnostics to the log channel `log/grapher` -- errors, warnings,
+and lifecycle events. The channel's behavior (severity threshold, agent
+alerts, terminal mirror) is configured on `log/grapher[log]`; see `doc:logohr`.
 """
 
 

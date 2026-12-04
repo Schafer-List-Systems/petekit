@@ -405,6 +405,13 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         total_manifest_entries = len(valid_manifests)
         restored_count = 0
         for _, name, meta in valid_manifests:
+            # Init-seeded buffers (docs, status, callables) are already in
+            # memory -- the constructor's version is authoritative, and the
+            # create would bounce off with 'already exists'.
+            if name in self._buffers:
+                restored_count += 1
+                continue
+
             # Extract the timestamps from the already-loaded manifest entry.
             created_at = meta.get("created_at")
             modified_at = meta.get("modified_at")
@@ -423,10 +430,19 @@ async def _restore_create_buffers(self: BufferManager) -> None:
             # Re-create the buffer with its original timestamps.
             metadata = {"created_at": created_at, "modified_at": modified_at or created_at}
             try:
-                await _create_buffer_implementation(self, name, text, False, metadata)
+                result = await _create_buffer_implementation(self, name, text, False, metadata)
             except Exception as e:
                 # Best-effort: non-critical restore -- log and continue.
                 logging.warning(f"[_restore_create_buffers] failed to restore buffer '{name}': {e}")
+                continue
+
+            # A guard rejection returns instead of raising -- log it at the same
+            # loudness the watchdog handlers use, or the failure stays invisible.
+            if isinstance(result, dict) and not result.get("ok", False):
+                _logger.error(
+                    f"[_restore_create_buffers] failed to restore buffer '{name}': "
+                    f"{result.get('error', 'unknown')}"
+                )
                 continue
 
             restored_count += 1

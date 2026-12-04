@@ -108,6 +108,24 @@ class TestAppendOnly:
         # The appended text continues the empty in-progress line.
         assert sbm_with_stream.get_buffer("stream:t").get_text() == "a\nb\nc\nd\ne\nf\n"
 
+    async def test_empty_overwrite_clears_the_stream(self, sbm_with_stream):
+        # An empty new state is the sanctioned stream clear: the guard allows
+        # it and the stream ends up empty, still a stream.
+        result = await sbm_with_stream.create_buffer("stream:t", text="", overwrite=True)
+
+        assert result["ok"], result
+        assert sbm_with_stream.get_buffer("stream:t").get_text() == ""
+
+    async def test_append_after_clear_allowed(self, sbm_with_stream):
+        # A cleared stream behaves like a fresh one: the next append starts
+        # from the empty state.
+        await sbm_with_stream.create_buffer("stream:t", text="", overwrite=True)
+
+        result = await sbm_with_stream.write_buffer("stream:t", "f\n")
+
+        assert result["ok"]
+        assert sbm_with_stream.get_buffer("stream:t").get_text() == "f\n"
+
     async def test_removing_content_via_edit_rejected(self, sbm_with_stream):
         result = await sbm_with_stream.edit_buffer("stream:t", "b\n", "")
         assert not result["ok"]

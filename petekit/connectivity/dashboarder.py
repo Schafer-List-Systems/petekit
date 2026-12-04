@@ -17,11 +17,14 @@ from peteos.oap.agentic_object import AgenticObject
 
 from petekit.function.function_caller import FunctionCaller
 from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint
-from petekit.text.option_buffer_manager import (
-    _fire_action,
-    _log_agent_error,
-    _origin_name_from_option_buffer_name,
+from petekit.text.action import (
+    ensure_action_doc,
+    fire_action,
+    log_agent_error,
     validate_and_prepare_action_config,
+)
+from petekit.text.option_buffer_manager import (
+    _origin_name_from_option_buffer_name,
 )
 from petekit.connectivity.web_server import add_registry_listener, get_server, list_servers
 
@@ -51,6 +54,8 @@ _DASHBOARDER_DOC = """
 You mount GET and WebSocket endpoints on a pre-configured web server
 and fan out create/update/remove events to all connected browsers.
 Cards are placed on content buffers and subscribed to one or more dashboard servers.
+The action's shape -- built-in actions, custom functions, and their
+creation-time verification -- is documented in `doc:actions`.
 
 ### Workflow
 
@@ -178,6 +183,11 @@ See `doc:dashboarder:card.html` for a working example.
 The Dashboarder mounts the page on the web server, the browser loads the page,
 opens the WebSocket, receives the create_card event, renders the card, and
 re-renders on every update to my-data.
+
+Dashboarder logs diagnostics to the log channel `log/dashboarder` -- errors,
+warnings, and lifecycle events. The channel's behavior (severity threshold,
+agent alerts, terminal mirror) is configured on `log/dashboarder[log]`; see
+`doc:logohr`.
 """
 
 # Default HTML served to the browser when the main page buffer is empty.
@@ -589,7 +599,7 @@ async def _seed_dashboard_cards(
         # agent gets the hint what went wrong.
         existing = dashboard.cards.get(card_id)
         if existing is not None:
-            await _log_agent_error(
+            await log_agent_error(
                 dashboarder,
                 f"dashboard '{dashboard.id}': card id '{card_id}' from '{buf_name}' clashes with "
                 f"'{existing.option_buffer_name}' -- the first card keeps the slot",
@@ -733,8 +743,7 @@ async def _ws_message_handler(
         return
 
     # Fire each configured on_click action against the content buffer.
-    for action in entry.config.get("on_click", []):
-        await _fire_action(dashboarder, action, origin_name)
+    await fire_action(dashboarder, entry.config.get("on_click", []), origin_name)
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -1005,13 +1014,10 @@ def _before_create_dashboard_card(
         if not isinstance(config["on_click"], list):
             return f"'on_click' must be a list in '{option_buffer.name}'"
 
-        # Validate and prepare each action via the option buffer manager's machinery.
-        for action in config["on_click"]:
-            if not isinstance(action, dict):
-                return f"each 'on_click' entry must be an object in '{option_buffer.name}'"
-            error = validate_and_prepare_action_config(dashboarder, option_buffer, config, action)
-            if error:
-                return f"{error} in '{option_buffer.name}'"
+        # Validate and prepare the actions as one batch via the action machinery.
+        error = validate_and_prepare_action_config(dashboarder, option_buffer, config, config["on_click"])
+        if error:
+            return f"{error} in '{option_buffer.name}'"
 
     return None
 
@@ -1533,6 +1539,9 @@ class Dashboarder(FunctionCaller, AgenticObject):
 
         # Seed the doc buffer with the module documentation.
         self._create_buffer(_DASHBOARDER_DOC_BUFFER, text=_DASHBOARDER_DOC)
+
+        # Seed the canonical actions documentation -- idempotent across hosts.
+        ensure_action_doc(self)
         self._create_buffer(f"{_DASHBOARDER_DOC_BUFFER}:main.html", text=_DEFAULT_DASHBOARD_HTML)
         self._create_buffer(f"{_DASHBOARDER_DOC_BUFFER}:card.html", text=_EXAMPLE_CARD_TEMPLATE)
 

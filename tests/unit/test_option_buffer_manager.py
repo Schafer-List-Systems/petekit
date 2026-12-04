@@ -11,16 +11,23 @@ from unittest.mock import AsyncMock, MagicMock
 
 from petekit.function.function_caller import FunctionCaller
 from petekit.text.buffer_manager import Buffer, BufferEntry, HookPoint
+from petekit.text.action import (
+    _do_notify,
+    fire_action,
+)
+from petekit.text.action import (
+    _do_notify,
+    fire_action,
+    validate_and_prepare_action_config,
+    verify_action_signature,
+)
 from petekit.text.option_buffer_manager import (
     OptionBufferManager,
-    _do_notify,
-    _fire_action,
     _option_type_from_option_buffer_name,
     _origin_name_from_option_buffer_name,
     _read_option_buffer_config,
     _reject_creation_if_origin_missing,
     _register_origin_cascade_drop,
-    validate_and_prepare_action_config,
 )
 
 
@@ -347,18 +354,18 @@ class TestValidateAndPrepareActionConfig:
         await obm.create_buffer("origin[notes]", text='{"on_click": {"name": "!notify"}}')
         option_buffer = obm.get_buffer("origin[notes]")
         buffer_config = json.loads(option_buffer.get_text())
-        config = buffer_config["on_click"]
+        action = buffer_config["on_click"]
 
-        error = validate_and_prepare_action_config(obm, option_buffer, buffer_config, config)
+        error = validate_and_prepare_action_config(obm, option_buffer, buffer_config, action)
 
         assert error is None
-        assert config["action_config"]["persistent_thread_id"] == "thread-1"
+        assert action["persistent_thread_id"] == "thread-1"
         # The enriched config was persisted back into the option buffer.
         patched = json.loads(option_buffer.get_text())
-        assert patched["on_click"]["action_config"]["persistent_thread_id"] == "thread-1"
+        assert patched["on_click"]["persistent_thread_id"] == "thread-1"
 
     async def test_notify_with_existing_thread_id_is_left_alone(self, obm):
-        buffer_config = {"on_click": {"name": "!notify", "action_config": {"persistent_thread_id": "keep"}}}
+        buffer_config = {"on_click": {"name": "!notify", "persistent_thread_id": "keep"}}
         option_buffer = Buffer(
             name="origin[notes]",
             lines=[BufferEntry(data=json.dumps(buffer_config), modified_at=1.0, object_at=1.0)],
@@ -367,37 +374,163 @@ class TestValidateAndPrepareActionConfig:
         )
         error = validate_and_prepare_action_config(obm, option_buffer, buffer_config, buffer_config["on_click"])
         assert error is None
-        assert buffer_config["on_click"]["action_config"]["persistent_thread_id"] == "keep"
-
-    async def test_notify_with_non_dict_action_config_rejected(self, obm):
-        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, {"name": "!notify", "action_config": "nope"})
-        assert "must be a dictionary" in error
+        assert buffer_config["on_click"]["persistent_thread_id"] == "keep"
 
     async def test_notify_without_thread_id_rejected(self, obm, monkeypatch):
         monkeypatch.setattr(obm, "get_current_thread_id", lambda: None)
         error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, {"name": "!notify"})
         assert "cannot determine current thread ID" in error
 
-    def test_non_notify_action_with_dict_action_config_allowed(self, obm):
-        config = {"name": "my_action", "action_config": {"x": 1}}
+    def test_non_notify_action_with_own_config_keys_allowed(self, obm):
+        config = {"name": "my_action", "x": 1}
         assert validate_and_prepare_action_config(obm, Buffer(name="b"), {}, config) is None
 
-    def test_non_notify_action_with_non_dict_action_config_rejected(self, obm):
-        config = {"name": "my_action", "action_config": 42}
-        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, config)
-        assert "[my_action] action_config must be a dictionary" in error
+    def test_non_string_name_rejected(self, obm):
+        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, {"name": 42})
+        assert "missing a 'name' field" in error
+
+    async def test_list_of_actions_all_enriched(self, obm, monkeypatch):
+        monkeypatch.setattr(obm, "get_current_thread_id", lambda: "thread-1")
+        actions = [{"name": "my_action"}, {"name": "my_action"}]
+
+        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {"actions": actions}, actions)
+
+        assert error is None
+        assert actions[0]["persistent_thread_id"] == "thread-1"
+        assert actions[1]["persistent_thread_id"] == "thread-1"
+
+    async def test_list_with_one_bad_action_rejects_the_batch(self, obm):
+        actions = [{"name": "my_action"}, {"name": ""}]
+
+        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, actions)
+
+        assert "missing a 'name' field" in error
+
+    async def test_list_with_non_dict_entry_rejected(self, obm):
+        error = validate_and_prepare_action_config(obm, Buffer(name="b"), {}, [{"name": "my_action"}, "nope"])
+
+        assert "action config must be a dictionary" in error
 
 
 class TestFireAction:
     async def test_read_action_runs(self, obm):
         await obm.create_buffer("origin", text="data")
-        await _fire_action(obm, {"name": "!read"}, "origin")
+        await fire_action(obm, {"name": "!read"}, "origin")
 
     async def test_touch_action_bumps_modified_at(self, obm):
         await obm.create_buffer("origin", text="data")
         before = obm.get_buffer("origin").modified_at
-        await _fire_action(obm, {"name": "!touch"}, "origin")
+        await fire_action(obm, {"name": "!touch"}, "origin")
         assert obm.get_buffer("origin").modified_at > before
+
+    async def test_touch_action_with_explicit_target(self, obm):
+        # The action names the buffer to touch -- the origin is left alone.
+        await obm.create_buffer("origin", text="data")
+        await obm.create_buffer("other", text="x")
+        origin_before = obm.get_buffer("origin").modified_at
+        other_before = obm.get_buffer("other").modified_at
+
+        await fire_action(obm, {"name": "!touch", "buffer": "other"}, "origin")
+
+        assert obm.get_buffer("other").modified_at > other_before
+        assert obm.get_buffer("origin").modified_at == origin_before
+
+    async def test_list_of_actions_dispatched_in_order(self, obm, monkeypatch):
+        sent: list = []
+
+        async def fake_notify(prompt, persistent_thread_id=None):
+            sent.append(prompt)
+
+        monkeypatch.setattr(obm, "notify_agent", fake_notify)
+        actions = [
+            {"name": "!notify", "prompt": "first"},
+            {"name": "!notify", "prompt": "second"},
+        ]
+
+        await fire_action(obm, actions, "origin")
+
+        assert sent == ["first", "second"]
+
+    async def test_empty_action_list_is_a_noop(self, obm):
+        await fire_action(obm, [], "origin")
+
+
+class TestVerifyActionSignature:
+    async def test_declared_config_keys_verify(self, obm, monkeypatch):
+        async def my_action(buffer_name: str = "") -> str:
+            return "fired"
+
+        monkeypatch.setattr(obm, "get_function", lambda name: {"ok": True, "args": ["buffer_name"], "required_args": [], "callable": my_action}, raising=False)
+
+        assert verify_action_signature(obm, {"name": "my_action", "buffer_name": "origin"}) is None
+
+    async def test_unknown_config_key_rejected(self, obm, monkeypatch):
+        async def my_action() -> str:
+            return "fired"
+
+        monkeypatch.setattr(obm, "get_function", lambda name: {"ok": True, "args": [], "required_args": [], "callable": my_action}, raising=False)
+
+        error = verify_action_signature(obm, {"name": "my_action", "buffer_name": "origin"})
+        assert "Unknown argument 'buffer_name'" in error
+
+    async def test_missing_required_argument_rejected(self, obm, monkeypatch):
+        async def my_action(old_text: str, new_text: str) -> str:
+            return "fired"
+
+        monkeypatch.setattr(obm, "get_function", lambda name: {"ok": True, "args": ["old_text", "new_text"], "required_args": ["old_text", "new_text"], "callable": my_action}, raising=False)
+
+        error = verify_action_signature(obm, {"name": "my_action"})
+        # Several arguments are missing -- the error names one of them.
+        assert "Missing required argument" in error
+        assert ("'old_text'" in error or "'new_text'" in error)
+
+    async def test_context_keys_cover_required_arguments(self, obm, monkeypatch):
+        async def my_action(old_text: str, new_text: str) -> str:
+            return "fired"
+
+        monkeypatch.setattr(obm, "get_function", lambda name: {"ok": True, "args": ["old_text", "new_text"], "required_args": ["old_text", "new_text"], "callable": my_action}, raising=False)
+
+        context_types = {"old_text": "str", "new_text": "str"}
+        assert verify_action_signature(obm, {"name": "my_action"}, context_types) is None
+
+    async def test_context_type_mismatch_rejected(self, obm, monkeypatch):
+        async def my_action(old_text: int) -> str:
+            return "fired"
+
+        monkeypatch.setattr(obm, "get_function", lambda name: {"ok": True, "args": ["old_text"], "required_args": ["old_text"], "callable": my_action}, raising=False)
+
+        error = verify_action_signature(obm, {"name": "my_action"}, {"old_text": "str"})
+        assert "annotated 'int'" in error
+        assert "provides 'str'" in error
+
+    async def test_config_value_type_mismatch_rejected(self, obm, monkeypatch):
+        async def my_action(count: int) -> str:
+            return "fired"
+
+        monkeypatch.setattr(obm, "get_function", lambda name: {"ok": True, "args": ["count"], "required_args": ["count"], "callable": my_action}, raising=False)
+
+        error = verify_action_signature(obm, {"name": "my_action", "count": "5"})
+        assert "annotated 'int'" in error
+        assert "provides 'str'" in error
+
+    async def test_unannotated_parameters_accepted(self, obm, monkeypatch):
+        async def my_action(anything) -> str:
+            return "fired"
+
+        monkeypatch.setattr(obm, "get_function", lambda name: {"ok": True, "args": ["anything"], "required_args": [], "callable": my_action}, raising=False)
+
+        assert verify_action_signature(obm, {"name": "my_action", "anything": "x"}) is None
+
+    async def test_unregistered_function_rejected(self, obm, monkeypatch):
+        monkeypatch.setattr(obm, "get_function", lambda name: {"ok": False, "error": "No function named 'no_such_fn'."}, raising=False)
+
+        error = verify_action_signature(obm, {"name": "no_such_fn"})
+        assert "No function named 'no_such_fn'" in error
+
+    async def test_built_in_actions_are_skipped(self, obm):
+        # Built-ins are dispatched by the machinery -- their extra keys are
+        # none of the signature verification's business.
+        assert verify_action_signature(obm, {"name": "!notify", "anything": 1}) is None
 
     async def test_notify_with_explicit_prompt(self, obm, monkeypatch):
         await obm.create_buffer("origin", text="data")
@@ -407,23 +540,10 @@ class TestFireAction:
             sent.append((prompt, persistent_thread_id))
 
         monkeypatch.setattr(obm, "notify_agent", fake_notify)
-        await _fire_action(obm, {"name": "!notify", "action_config": {"prompt": "hello"}}, "origin")
+        await fire_action(obm, {"name": "!notify", "prompt": "hello"}, "origin")
         assert sent == [("hello", None)]
 
-    async def test_notify_without_action_config_is_a_noop(self, obm, monkeypatch):
-        # _fire_action only dispatches !notify when action_config is a dict --
-        # a bare {"name": "!notify"} silently does nothing.
-        await obm.create_buffer("origin", text="data")
-        sent = []
-
-        async def fake_notify(prompt, persistent_thread_id=None):
-            sent.append(prompt)
-
-        monkeypatch.setattr(obm, "notify_agent", fake_notify)
-        await _fire_action(obm, {"name": "!notify"}, "origin")
-        assert sent == []
-
-    async def test_notify_default_prompt_via_empty_action_config(self, obm, monkeypatch):
+    async def test_notify_default_prompt_for_bare_action(self, obm, monkeypatch):
         await obm.create_buffer("origin", text="the payload")
         sent = []
 
@@ -431,7 +551,7 @@ class TestFireAction:
             sent.append(prompt)
 
         monkeypatch.setattr(obm, "notify_agent", fake_notify)
-        await _fire_action(obm, {"name": "!notify", "action_config": {}}, "origin")
+        await fire_action(obm, {"name": "!notify"}, "origin")
         assert len(sent) == 1
         assert "the payload" in sent[0]
         assert "fired at" in sent[0]
@@ -443,12 +563,12 @@ class TestFireAction:
             raise RuntimeError("backend down")
 
         monkeypatch.setattr(obm, "notify_agent", failing_notify)
-        await _fire_action(obm, {"name": "!notify", "action_config": {"prompt": "p"}}, "origin")
+        await fire_action(obm, {"name": "!notify", "prompt": "p"}, "origin")
 
     async def test_drop_action_drops_origin_by_default(self, obm):
         await obm.create_buffer("origin", text="data")
         await obm.create_buffer("origin[notes]", text="{}")
-        await _fire_action(obm, {"name": "!drop"}, "origin")
+        await fire_action(obm, {"name": "!drop"}, "origin")
         assert obm.get_buffer("origin") is None
         # Dropping the origin cascades to the option buffer.
         assert obm.get_buffer("origin[notes]") is None
@@ -456,11 +576,11 @@ class TestFireAction:
     async def test_drop_action_with_explicit_target(self, obm):
         await obm.create_buffer("origin", text="data")
         await obm.create_buffer("other", text="x")
-        await _fire_action(obm, {"name": "!drop", "action_config": {"buffer": "other"}}, "origin")
+        await fire_action(obm, {"name": "!drop", "buffer": "other"}, "origin")
         assert obm.get_buffer("other") is None
         assert obm.get_buffer("origin") is not None
 
-    async def test_custom_action_receives_configured_kwargs(self, obm, monkeypatch):
+    async def test_custom_action_receives_its_own_keys_as_arguments(self, obm, monkeypatch):
         calls = []
 
         async def fake_call(action, kwargs):
@@ -470,7 +590,7 @@ class TestFireAction:
         # A plain OptionBufferManager has no call_function -- the stub stands in
         # for a FunctionCaller-derived manager.
         monkeypatch.setattr(obm, "call_function", fake_call, raising=False)
-        await _fire_action(obm, {"name": "my_action", "kwargs": {"x": 1}}, "origin")
+        await fire_action(obm, {"name": "my_action", "x": 1}, "origin")
         assert calls == [("my_action", {"x": 1})]
 
     async def test_custom_action_failure_is_contained(self, obm, monkeypatch):
@@ -478,7 +598,7 @@ class TestFireAction:
             return {"ok": False, "error": "boom"}
 
         monkeypatch.setattr(obm, "call_function", fake_call, raising=False)
-        await _fire_action(obm, {"name": "my_action"}, "origin")
+        await fire_action(obm, {"name": "my_action"}, "origin")
 
     async def test_custom_action_dispatches_through_function_caller(self):
         # The real integration: custom actions resolve through the function
@@ -495,7 +615,7 @@ class TestFireAction:
                 return "done"
 
             await mgr.register_function(my_action)
-            await _fire_action(mgr, {"name": "my_action", "kwargs": {"x": 7}}, "origin")
+            await fire_action(mgr, {"name": "my_action", "x": 7}, "origin")
             assert calls == [7]
         finally:
             mgr._watchdog.stop()
@@ -580,7 +700,7 @@ class TestActionErrorLogRouting:
         mgr = ActionCapable(name=f"test-obm-{uuid.uuid4().hex[:8]}")
         try:
             # No function registered -- call_function fails with a clear error.
-            await _fire_action(mgr, {"name": "click_probe", "kwargs": {}}, "examples/chess/status.json")
+            await fire_action(mgr, {"name": "click_probe", "kwargs": {}}, "examples/chess/status.json")
             log_buffer = mgr.get_buffer("log/option_buffer_manager")
             assert log_buffer is not None
             assert "custom action 'click_probe' failed for 'examples/chess/status.json'" in log_buffer.get_text()
@@ -603,7 +723,7 @@ class TestActionErrorLogRouting:
 
         monkeypatch.setattr(mgr, "log", fake_log)
         try:
-            await _fire_action(
+            await fire_action(
                 mgr,
                 {"name": "click_probe", "kwargs": {}, "persistent_thread_id": "thread-9"},
                 "examples/chess/status.json",
@@ -624,32 +744,32 @@ class TestActionErrorLogRouting:
 
         monkeypatch.setattr(obm, "drop_buffer", failing_drop)
         with caplog.at_level("ERROR", logger="option_buffer_manager"):
-            await _fire_action(obm, {"name": "!drop", "action_config": {"buffer": "nope"}}, "origin")
+            await fire_action(obm, {"name": "!drop", "buffer": "nope"}, "origin")
         assert "!drop failed for 'nope': drop refused" in caplog.text
 
     async def test_persistent_thread_id_injected_for_custom_actions(self, obm, monkeypatch):
-        # Inside a session the thread is injected at the action level and
-        # persisted into the option buffer text.
+        # Inside a session the thread is injected at the top level of the
+        # action and persisted into the option buffer text.
         await obm.create_buffer("origin", text="data")
-        await obm.create_buffer("origin[timer]", text='{"name": "my_action", "kwargs": {}}')
+        await obm.create_buffer("origin[timer]", text='{"action": {"name": "my_action"}}')
         option_buffer = obm.get_buffer("origin[timer]")
         config = json.loads(option_buffer.get_text())
 
         monkeypatch.setattr(obm, "get_current_thread_id", lambda: "thread-42")
-        error = validate_and_prepare_action_config(obm, option_buffer, config, config)
+        error = validate_and_prepare_action_config(obm, option_buffer, config, config["action"])
         assert error is None
-        assert config["persistent_thread_id"] == "thread-42"
+        assert config["action"]["persistent_thread_id"] == "thread-42"
         assert '"persistent_thread_id": "thread-42"' in option_buffer.get_text()
 
     async def test_persistent_thread_id_skipped_outside_session(self, obm):
         # Outside a session there is no thread to inject -- the config is
         # untouched and the update is not rejected.
         await obm.create_buffer("origin", text="data")
-        await obm.create_buffer("origin[timer]", text='{"name": "my_action"}')
+        await obm.create_buffer("origin[timer]", text='{"action": {"name": "my_action"}}')
         option_buffer = obm.get_buffer("origin[timer]")
         config = json.loads(option_buffer.get_text())
 
-        error = validate_and_prepare_action_config(obm, option_buffer, config, config)
+        error = validate_and_prepare_action_config(obm, option_buffer, config, config["action"])
         assert error is None
-        assert "persistent_thread_id" not in config
+        assert "persistent_thread_id" not in config["action"]
 

@@ -144,7 +144,9 @@ class TestTerminalMirror:
     async def test_terminal_false_does_not_mirror(self, logohr, caplog):
         with caplog.at_level(logging.DEBUG, logger="logohr.croner"):
             await logohr.log("croner", "error", "quiet")
-        assert not any("quiet" in rec.message for rec in caplog.records)
+        # The mirror logger stays silent -- the dropped-alert diagnostic may
+        # echo the entry, but it is not a mirror.
+        assert not any(rec.name == "logohr.croner" for rec in caplog.records)
 
 
 class TestAlertTargetPrecedence:

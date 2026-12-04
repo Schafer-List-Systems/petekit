@@ -125,13 +125,41 @@ class TestOptionFlow:
         assert not result["ok"]
         assert "syntax error" in result["error"]
 
+    async def test_option_creation_rejects_unknown_config_field(self, basher):
+        await basher.create_buffer("script.sh", text="echo hi\n")
+
+        result = await basher.create_buffer("script.sh[bash]", text='{"bogus": 1}')
+
+        assert not result["ok"]
+        assert "unknown config fields" in result["error"]
+
+    async def test_option_creation_rejects_non_bool_append_streams(self, basher):
+        await basher.create_buffer("script.sh", text="echo hi\n")
+
+        result = await basher.create_buffer("script.sh[bash]", text='{"append_streams": "yes"}')
+
+        assert not result["ok"]
+        assert "append_streams must be a boolean" in result["error"]
+
+    async def test_script_runs_with_bash_not_sh(self, basher):
+        # The syntax gate and the executor must be the same interpreter: a
+        # bashism passes the gate and must actually run under /bin/bash --
+        # under /bin/sh (dash) the script would fail before echoing.
+        await basher.create_buffer("bashism.sh", text="if [[ 1 == 1 ]]; then echo bash-ok; fi\n")
+        result = await basher.create_buffer("bashism.sh[bash]", text="{}")
+        assert result["ok"], result
+
+        await _wait_until(
+            lambda: "bash-ok" in basher.get_buffer("bashism.sh:stdout").get_text()
+        )
+
 
 class TestRespawnOnTouch:
     async def test_touch_while_running_rejected(self, basher):
         await basher.create_buffer("sleeper.sh", text="sleep 30\n")
         await basher.create_buffer("sleeper.sh[bash]", text="{}")
 
-        result = await basher.edit_buffer("sleeper.sh[bash]", old_string="{}", new_string='{"x": 1}')
+        result = await basher.edit_buffer("sleeper.sh[bash]", old_string="{}", new_string='{"append_streams": true}')
 
         assert not result["ok"]
         assert "still running" in result["error"]
@@ -145,11 +173,20 @@ class TestRespawnOnTouch:
         assert not result["ok"]
         assert "not valid JSON" in result["error"]
 
-    async def test_touch_respawns_finished_process(self, basher, started):
+    async def test_touch_invalid_config_rejected(self, basher, started):
         old_handle = basher.bash_processes[started]
         await _wait_until(lambda: old_handle.closed)
 
-        result = await basher.edit_buffer(f"{started}[bash]", old_string="{}", new_string='{"note": "touched"}')
+        result = await basher.edit_buffer(f"{started}[bash]", old_string="{}", new_string='{"bogus": 1}')
+
+        assert not result["ok"]
+        assert "unknown config fields" in result["error"]
+
+    async def test_touch_respawns_finished_process_append_mode(self, basher, started):
+        old_handle = basher.bash_processes[started]
+        await _wait_until(lambda: old_handle.closed)
+
+        result = await basher.edit_buffer(f"{started}[bash]", old_string="{}", new_string='{"append_streams": true}')
         assert result["ok"]
 
         new_handle = basher.bash_processes[started]
@@ -161,6 +198,24 @@ class TestRespawnOnTouch:
         )
         stdout = basher.get_buffer(f"{started}:stdout").get_text()
         assert "--- respawned ---" in stdout
+
+    async def test_respawn_overwrites_streams_by_default(self, basher, started):
+        old_handle = basher.bash_processes[started]
+        await _wait_until(lambda: old_handle.closed)
+
+        # The default respawn overwrites the output streams from scratch --
+        # the old run's output is gone, no separator is written.
+        result = await basher.edit_buffer(f"{started}[bash]", old_string="{}", new_string="{}")
+        assert result["ok"]
+
+        # Wait for the NEW run to finish: its output must have replaced the old.
+        new_handle = basher.bash_processes[started]
+        assert new_handle is not old_handle
+        await _wait_until(lambda: new_handle.closed)
+
+        stdout = basher.get_buffer(f"{started}:stdout").get_text()
+        assert stdout.count("hello") == 1
+        assert "--- respawned ---" not in stdout
 
     async def test_respawn_reruns_edited_script(self, basher, started):
         old_handle = basher.bash_processes[started]

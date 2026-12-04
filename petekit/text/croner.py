@@ -16,10 +16,13 @@ from peteos.oap.agentic_object import AgenticObject
 from petekit.function.function_caller import FunctionCaller
 from petekit.text.buffer_manager import Buffer, HookPoint
 from petekit.log.logohr import Logohr
+from petekit.text.action import (
+    ensure_action_doc,
+    fire_action,
+    validate_and_prepare_action_config,
+)
 from petekit.text.option_buffer_manager import (
     _read_option_buffer_config,
-    _fire_action,
-    validate_and_prepare_action_config,
 )
 
 
@@ -40,6 +43,8 @@ The Croner attaches time-based actions to any buffer via [timer], [alarm],
 [schedule], and [event] option buffers. Create `<buffer-name>[timer]`, `[alarm]`,
 `[schedule]`, or `[event]` to schedule a timed action on that buffer. Only one
 option buffer per trigger type is allowed per origin buffer.
+The action's shape -- built-in actions, custom functions, and their
+creation-time verification -- is documented in `doc:actions`.
 
 ### Buffer Naming
 
@@ -52,7 +57,8 @@ option buffer per trigger type is allowed per origin buffer.
 
 Create the option buffer on the target buffer to enable the trigger.
 The target buffer must exist first. The option buffer holds a flat JSON object
-with a `name` and one trigger specifier (`timer`, `alarm`, `schedule`, or `event`).
+with an `action` -- a single action config or a list of them -- and one trigger
+specifier (`timer`, `alarm`, `schedule`, or `event`).
 
 ### Trigger Types
 
@@ -61,7 +67,7 @@ the job fires. By default the job fires once and is removed. Set `repeat: true`
 to make it a recurring timer:
 
 ```json
-{{"name": "!read", "timer": 60, "repeat": true}}
+{{"action": {{"name": "!read"}}, "timer": 60, "repeat": true}}
 ```
 
 **Warning** -- timers are not persisted across system restarts. When the system
@@ -72,7 +78,7 @@ time is lost. If the exact fire time matters, use `alarm` or `schedule` instead.
 fires daily at that time:
 
 ```json
-{{"name": "!read", "time": "08:00:00"}}
+{{"action": {{"name": "!read"}}, "time": "08:00:00"}}
 ```
 
 `schedule`  --  Crontab-style field matching. Fire when the current datetime matches
@@ -81,7 +87,7 @@ all specified fields. **All six fields are required**: `second`, `minute`, `hour
 `1-5` (range), `*/5` (step). `weekday 0 = Sunday`.
 
 ```json
-{{"name": "!read", "second": 0, "minute": 0, "hour": 9, "day": "*", "month": "*", "weekday": 1}}
+{{"action": {{"name": "!read"}}, "second": 0, "minute": 0, "hour": 9, "day": "*", "month": "*", "weekday": 1}}
 ```
 
 Examples:
@@ -98,13 +104,13 @@ are both required. The event fires once at that datetime and the [event] option
 buffer is dropped afterwards. The datetime must lie in the future:
 
 ```json
-{{"name": "!notify", "date": "2026-12-24", "time": "18:00:00", "action_config": {{"prompt": "it is time"}}}}
+{{"action": {{"name": "!notify", "prompt": "it is time"}}, "date": "2026-12-24", "time": "18:00:00"}}
 ```
 
 ### Built-In Actions
 
-The `name` can be the name of a custom function from the FunctionManager,
-or one of the built-in actions:
+The action's `name` can be the name of a custom function from the
+FunctionManager, or one of the built-in actions:
 
 - `!read`  --  reads the origin buffer, discarding the result but triggering the read hooks
 - `!touch`  --  writes an empty string to the origin buffer, triggering the update hooks
@@ -113,12 +119,13 @@ or one of the built-in actions:
 
 #### Built-In Action: !notify
 
-Set `name` to `!notify` and provide the notification text via `action_config`:
+Set the action's `name` to `!notify` and provide the notification text via
+`prompt`:
 
 ```json
 {{
-  "name": "!notify",
-  "action_config": {{
+  "action": {{
+    "name": "!notify",
     "prompt": "the timer has fired",
     "description": "alerts me when the timer fires"
   }}
@@ -129,7 +136,7 @@ Set `name` to `!notify` and provide the notification text via `action_config`:
 If `prompt` was not configured, a default hint naming the buffer, the current
 date and time, and the buffer content is used instead.
 
-**Configure it** -- `action_config` holds:
+**Configure it** -- the action holds:
 
 - `prompt` -- optional. The notification text delivered to you.
   If omitted, a default hint is used instead, naming the buffer and the
@@ -142,12 +149,12 @@ date and time, and the buffer content is used instead.
 
 #### Built-In Action: !drop
 
-Set `name` to `!drop` to drop a buffer when the trigger fires:
+Set the action's `name` to `!drop` to drop a buffer when the trigger fires:
 
 ```json
 {{
-  "name": "!drop",
-  "action_config": {{
+  "action": {{
+    "name": "!drop",
     "buffer": "the buffer to drop"
   }}
 }}
@@ -156,18 +163,36 @@ Set `name` to `!drop` to drop a buffer when the trigger fires:
 **What it does** -- calls `drop_buffer` on the target buffer when the
 trigger fires, running the normal drop hooks and guards.
 
-**Configure it** -- `action_config` holds:
+**Configure it** -- the action holds:
 
 - `buffer` -- optional. The name of the buffer to drop.
   If omitted, the origin buffer is dropped.
 
 ### Custom Action Signature
 
-The `name` is a function name string from the FunctionManager. It is called
-with `buffer_name` as the default keyword argument, plus any `kwargs` from
-the action config:
+The action's `name` is a function name string from the FunctionManager. The
+function is called with the action's own keys as its arguments -- nothing is
+injected implicitly. If the function needs to know which buffer the trigger
+is attached to, pass the name explicitly:
 
-- `buffer_name: str`  --  the name of the buffer this trigger is attached to
+```json
+{{"action": {{"name": "my_action", "buffer_name": "my-script"}}, "timer": 60}}
+```
+
+### Multiple Actions
+
+The `action` field accepts a list of action configs -- they fire in order
+when the trigger fires:
+
+```json
+{{
+  "action": [
+    {{"name": "!touch", "buffer": "other"}},
+    {{"name": "!notify", "prompt": "done"}}
+  ],
+  "timer": 60
+}}
+```
 
 ### Deleting a Scheduled Action
 
@@ -178,7 +203,11 @@ Drop the option buffer (`[timer]`, `[alarm]`, or `[schedule]`) to remove the tri
 - The target buffer must exist before the [timer], [alarm], or [schedule] option buffer can be created.
 - Dropping the target buffer automatically drops its option buffers.
 - Exactly one trigger key (`timer`, `alarm`, or `schedule`) is required in the JSON.
-- The `name` must be a function known to the FunctionManager or a built-in action (!notify, !read, !touch, !drop).
+- The action's `name` must be a function known to the FunctionManager or a built-in action (!notify, !read, !touch, !drop).
+
+Croner logs diagnostics to the log channel `log/croner` -- errors, warnings,
+and lifecycle events. The channel's behavior (severity threshold, agent
+alerts, terminal mirror) is configured on `log/croner[log]`; see `doc:logohr`.
 """
 
 
@@ -254,11 +283,12 @@ def _get_alarm_timeout(
     and returns the positive difference in seconds. Returns an error
     string on failure.
     """
-    # Parse the wall-clock time from the alarm config.
+    # Parse the wall-clock time from the alarm config -- strptime raises
+    # TypeError for non-string values (e.g. JSON null), same rejection.
     time_str = config.get("time", "")
     try:
         fire_time = datetime.datetime.strptime(time_str, "%H:%M:%S").time()
-    except ValueError:
+    except (TypeError, ValueError):
         return f"[Croner] invalid time format in [alarm] for {origin}"
 
     # Compute the target datetime by combining today with the fire time.
@@ -318,18 +348,20 @@ def _get_event_timeout(
     seconds from now. An event in the past is a config error. Returns an
     error string on failure.
     """
-    # Parse the event date -- both fields are required for a point-in-time event.
+    # Parse the event date -- both fields are required for a point-in-time
+    # event. strptime raises TypeError for non-string values (e.g. JSON null),
+    # same rejection as a bad format.
     date_str = config.get("date", "")
     try:
         event_date = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
-    except ValueError:
+    except (TypeError, ValueError):
         return f"[Croner] invalid date format in [event] for {origin} -- expected YYYY-MM-DD"
 
     # Parse the event time.
     time_str = config.get("time", "")
     try:
         event_time = datetime.datetime.strptime(time_str, "%H:%M:%S").time()
-    except ValueError:
+    except (TypeError, ValueError):
         return f"[Croner] invalid time format in [event] for {origin} -- expected HH:MM:SS"
 
     # Combine into the target datetime and compute the timeout from now.
@@ -346,10 +378,9 @@ def _get_event_timeout(
 async def _fire_job_action(croner: Croner, job: _Timer | _Alarm | _Schedule | _Event) -> None:
     """Fire the action configured on the job.
 
-    Reads the option buffer config, normalizes it into the generic action
-    config of the option buffer manager, and delegates to its machinery. The
-    custom actions receive the origin buffer name as their sole keyword
-    argument. One-shot jobs drop their option buffer afterwards.
+    Reads the option buffer config and delegates its `action` field -- a
+    single action config or a list of them -- to the action machinery.
+    One-shot jobs drop their option buffer afterwards.
     """
     # Determine the trigger type suffix and option buffer name.
     if isinstance(job, _Timer):
@@ -367,16 +398,8 @@ async def _fire_job_action(croner: Croner, job: _Timer | _Alarm | _Schedule | _E
     if config is None:
         return
 
-    # Normalize the job config into the generic action config: the custom
-    # actions receive the origin buffer name as their sole keyword argument.
-    action_config = {
-        "name": config.get("name"),
-        "action_config": config.get("action_config") or {},
-        "kwargs": {"buffer_name": job.origin},
-    }
-
     # Delegate the dispatch to the generic action machinery.
-    await _fire_action(croner, action_config, job.origin)
+    await fire_action(croner, config.get("action"), job.origin)
 
     # Drop one-shot event buffers.
     if isinstance(job, _Timer) and not job.repeat:
@@ -588,13 +611,12 @@ async def _before_update_timer(
     if not isinstance(job, dict):
         return await _reject_job_config(croner, new_buffer.name, "timer buffer must be a JSON object")
 
-    # Reject missing or empty action name.
-    if not isinstance(job.get("name"), str) or not job["name"]:
-        return await _reject_job_config(croner, new_buffer.name, "name is required and must be a non-empty string")
+    # The job carries its action(s) under the `action` key -- a single action
+    # config or a list of them, validated and prepared by the action machinery.
+    if "action" not in job:
+        return await _reject_job_config(croner, new_buffer.name, "action is required -- a single action config or a list of them")
 
-    # Validate and prepare the action_config via the generic machinery --
-    # for !notify it injects the current thread ID when absent.
-    prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job)
+    prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job["action"])
     if prepare_error:
         return prepare_error
 
@@ -606,6 +628,14 @@ async def _before_update_timer(
     # Reject non-boolean repeat value.
     if job.get("repeat") is not None and not isinstance(job["repeat"], bool):
         return "repeat must be a boolean"
+
+    # Reject any unknown top-level key -- the trigger fields and the `action`
+    # field are all the job owns; everything inside the action is the action
+    # machinery's business.
+    valid_fields = {"action", "timer", "repeat"}
+    unknown = {k for k in job if k not in valid_fields}
+    if unknown:
+        return f"timer has unknown fields: {', '.join(sorted(unknown))}"
 
     return None
 
@@ -619,7 +649,6 @@ async def _before_update_alarm(
     """Guard the [alarm] option buffer against invalid JSON.
 
     Required: action (string), time (string HH:MM:SS).
-    Optional: date (string YYYY-MM-DD).
     """
     # Accept empty buffer as a no-op.
     text = new_buffer.get_text()
@@ -636,13 +665,12 @@ async def _before_update_alarm(
     if not isinstance(job, dict):
         return await _reject_job_config(croner, new_buffer.name, "alarm buffer must be a JSON object")
 
-    # Reject missing or empty action name.
-    if not isinstance(job.get("name"), str) or not job["name"]:
-        return await _reject_job_config(croner, new_buffer.name, "name is required and must be a non-empty string")
+    # The job carries its action(s) under the `action` key -- a single action
+    # config or a list of them, validated and prepared by the action machinery.
+    if "action" not in job:
+        return await _reject_job_config(croner, new_buffer.name, "action is required -- a single action config or a list of them")
 
-    # Validate and prepare the action_config via the generic machinery --
-    # for !notify it injects the current thread ID when absent.
-    prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job)
+    prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job["action"])
     if prepare_error:
         return prepare_error
 
@@ -652,9 +680,15 @@ async def _before_update_alarm(
     if not isinstance(timeout_or_error, float):
         return await _reject_job_config(croner, new_buffer.name, timeout_or_error)
 
-    # Reject non-string date field.
-    if job.get("date") is not None and not isinstance(job["date"], str):
-        return "alarm.date must be a string (YYYY-MM-DD) or absent"
+    # Reject any unknown top-level key -- the trigger fields and the `action`
+    # field are all the job owns; everything inside the action is the action
+    # machinery's business.
+    # A date field is deliberately absent: the alarm fires daily at its
+    # wall-clock time -- a point-in-time fire is what [event] is for.
+    valid_fields = {"action", "time"}
+    unknown = {k for k in job if k not in valid_fields}
+    if unknown:
+        return f"alarm has unknown fields: {', '.join(sorted(unknown))}"
 
     return None
 
@@ -685,13 +719,12 @@ async def _before_update_schedule(
     if not isinstance(job, dict):
         return await _reject_job_config(croner, new_buffer.name, "schedule buffer must be a JSON object")
 
-    # Reject missing or empty action name.
-    if not isinstance(job.get("name"), str) or not job["name"]:
-        return await _reject_job_config(croner, new_buffer.name, "name is required and must be a non-empty string")
+    # The job carries its action(s) under the `action` key -- a single action
+    # config or a list of them, validated and prepared by the action machinery.
+    if "action" not in job:
+        return await _reject_job_config(croner, new_buffer.name, "action is required -- a single action config or a list of them")
 
-    # Validate and prepare the action_config via the generic machinery --
-    # for !notify it injects the current thread ID when absent.
-    prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job)
+    prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job["action"])
     if prepare_error:
         return prepare_error
 
@@ -701,8 +734,10 @@ async def _before_update_schedule(
     if not isinstance(timeout_or_error, float):
         return await _reject_job_config(croner, new_buffer.name, timeout_or_error)
 
-    # Reject any unknown top-level key.
-    valid_fields = {"name", "second", "minute", "hour", "day", "month", "weekday", "action_config", "kwargs"}
+    # Reject any unknown top-level key -- the trigger fields and the `action`
+    # field are all the job owns; everything inside the action is the action
+    # machinery's business.
+    valid_fields = {"action", "second", "minute", "hour", "day", "month", "weekday"}
     unknown = {k for k in job if k not in valid_fields}
     if unknown:
         return f"schedule has unknown fields: {', '.join(sorted(unknown))}"
@@ -736,13 +771,12 @@ async def _before_update_event(
     if not isinstance(job, dict):
         return await _reject_job_config(croner, new_buffer.name, "event buffer must be a JSON object")
 
-    # Reject missing or empty action name.
-    if not isinstance(job.get("name"), str) or not job["name"]:
-        return await _reject_job_config(croner, new_buffer.name, "name is required and must be a non-empty string")
+    # The job carries its action(s) under the `action` key -- a single action
+    # config or a list of them, validated and prepared by the action machinery.
+    if "action" not in job:
+        return await _reject_job_config(croner, new_buffer.name, "action is required -- a single action config or a list of them")
 
-    # Validate and prepare the action_config via the generic machinery --
-    # for !notify it injects the current thread ID when absent.
-    prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job)
+    prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job["action"])
     if prepare_error:
         return prepare_error
 
@@ -752,8 +786,10 @@ async def _before_update_event(
     if not isinstance(timeout_or_error, float):
         return await _reject_job_config(croner, new_buffer.name, timeout_or_error)
 
-    # Reject any unknown top-level key.
-    valid_fields = {"name", "date", "time", "action_config", "kwargs"}
+    # Reject any unknown top-level key -- the trigger fields and the `action`
+    # field are all the job owns; everything inside the action is the action
+    # machinery's business.
+    valid_fields = {"action", "date", "time"}
     unknown = {k for k in job if k not in valid_fields}
     if unknown:
         return f"event has unknown fields: {', '.join(sorted(unknown))}"
@@ -924,6 +960,9 @@ class Croner(FunctionCaller, Logohr, AgenticObject):
 
         # Seed the doc buffer with the module documentation.
         self._create_buffer(_CRONER_DOC_BUFFER, text=_CRONER_DOC)
+
+        # Seed the canonical actions documentation -- idempotent across hosts.
+        ensure_action_doc(self)
 
         # Register per-trigger validation hooks for update and create.
         # CREATE fires 3 args (bm, new_buffer, args) but UPDATE needs 4 (bm, old, new, args).

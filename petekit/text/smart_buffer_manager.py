@@ -2,26 +2,26 @@ from __future__ import annotations
 
 import difflib
 import functools
-import inspect
 import json
 import logging
 import datetime
 import time
 from typing import Any
 from typing import Callable
-from typing import Dict
 
 from .buffer_manager import (
     Buffer,
     BufferManager,
     HookPoint,
 )
+from .action import PERSISTENT_THREAD_ID_FIELD, ensure_action_doc, fire_action, validate_and_prepare_action_config
 from .option_buffer_manager import (
     OptionBufferManager,
     _origin_name_from_option_buffer_name,
     _option_type_from_option_buffer_name,
 )
 
+from petekit.function.function_caller import FunctionCaller
 from petekit.function.function_manager import FunctionManager
 from peteos.oap.agentic_object import AgenticObject
 
@@ -37,6 +37,9 @@ _BEFORE_DROP_SUFFIX = "before_drop"
 _AFTER_DROP_SUFFIX = "after_drop"
 
 _SMART_BUFFER_PREFIX = "smart_buffer_manager."
+
+# The name of the reaction dispatch hook registered on the origin buffer.
+_DISPATCH_HOOK_NAME = f"{_SMART_BUFFER_PREFIX}action_dispatch"
 _SMART_BUFFER_MANAGER_HOOK_NAME = "smart_buffer_manager"
 _SMART_BUFFER_HOOK_PATTERN = r"^.+\[(before_update|after_update|before_drop|after_drop)\]$"
 
@@ -50,6 +53,9 @@ _OPTION_TYPE_TO_HOOK_POINT: dict[str, HookPoint] = {
 
 _SMART_BUFFER_DOC = f"""\
 ## Smart Buffer Manager
+
+The action's shape -- built-in actions, custom functions, and their
+creation-time verification -- is documented in `doc:actions`.
 
 You can register reactions on update or drop events that fire on buffers.
 Reactions execute before or after the event occurs.
@@ -203,6 +209,11 @@ You can also attach a notification reaction:
   every update, even if the new content is identical to the old.
 
 To remove a reaction, remove its entry from the option buffer.
+
+SmartBufferManager logs diagnostics to the log channel
+`log/smart_buffer_manager` -- errors, warnings, and reaction lifecycle
+events. The channel's behavior (severity threshold, agent alerts, terminal
+mirror) is configured on `log/smart_buffer_manager[log]`; see `doc:logohr`.
 """
 
 
@@ -295,384 +306,144 @@ def _make_brief_diff(
     return f"\n\n{new_buffer_name} updated +{added} -{removed} ~{changed}"
 
 
-def _make_notify_hook_for_update(
-    option_buffer: Buffer,
-) -> Callable:
-    """Factory that creates a notify hook for update hook points.
+def _make_dispatch_hook(option_buffer: Buffer, hook_point: HookPoint) -> Callable:
+    """Factory that creates the reaction dispatch hook for a hook point.
 
-    The returned closure has signature (bm, old_buffer, new_buffer, args) -> None.
-    It reads the `!notify` config from the option buffer at fire time and
-    delivers the notification to the agent.
+    The returned closure matches the hook point's signature and reads the
+    option buffer's `action` field fresh at fire time: !notify routes to the
+    smart manager's own delivery, everything else through the shared machinery.
+    A custom action's returned error string is propagated as the hook's own
+    rejection at before hook points -- after hook points cannot reject.
     """
-    async def notify_hook_for_update(
-        smart_buffer_manager: Any,
-        old_buffer: Buffer,
-        new_buffer: Buffer,
-        args: dict[str, Any],
-    ) -> None:
-        # Read the option buffer content fresh and parse it as JSON.
-        try:
-            config = json.loads(option_buffer.get_text())
-        except json.JSONDecodeError as e:
-            await smart_buffer_manager.log("smart_buffer_manager", "error", f"failed to parse option buffer '{option_buffer.name}' as JSON: {e}")
-            return
+    is_update = hook_point in (HookPoint.BEFORE_UPDATE_BUFFER, HookPoint.AFTER_UPDATE_BUFFER)
+    is_before = hook_point in (HookPoint.BEFORE_UPDATE_BUFFER, HookPoint.BEFORE_DROP_BUFFER)
 
-        # Extract the `!notify` reaction config from the parsed JSON.
-        reaction_config = config.get("!notify", {})
-        if not isinstance(reaction_config, dict):
-            await smart_buffer_manager.log("smart_buffer_manager", "error", f"'!notify' in '{option_buffer.name}' must be a dict -- got {type(reaction_config).__name__}")
-            return
+    if is_update:
+        async def dispatch_hook(smart_buffer_manager: Any, old_buffer: Buffer, new_buffer: Buffer, args: dict[str, Any]) -> str | None:
+            rejection = await _dispatch_reaction(
+                smart_buffer_manager,
+                option_buffer,
+                old_text=old_buffer.get_text() if old_buffer is not None else None,
+                new_text=new_buffer.get_text() if new_buffer is not None else None,
+            )
+            if is_before and rejection:
+                return rejection
+            return None
+    else:
+        async def dispatch_hook(smart_buffer_manager: Any, buffer: Buffer, args: dict[str, Any]) -> str | None:
+            rejection = await _dispatch_reaction(smart_buffer_manager, option_buffer, old_text=None, new_text=None)
+            if is_before and rejection:
+                return rejection
+            return None
 
-        # Skip the notification when trigger_on_noop is False and the origin buffer content is unchanged.
-        trigger_on_noop = reaction_config.get("trigger_on_noop", False)
-        if not trigger_on_noop:
-            origin_name = _origin_name_from_option_buffer_name(option_buffer.name)
-            old_text = old_buffer.get_text()
-            new_text = new_buffer.get_text()
-            if old_text == new_text:
-                _logger.debug(f"[notify_hook_for_update] origin '{origin_name}' content unchanged -- skipping")
-                return
-
-        # Extract the prompt -- use a default hint if absent.
-        prompt = reaction_config.get("prompt")
-        if not prompt:
-            origin = _origin_name_from_option_buffer_name(option_buffer.name)
-            now = datetime.datetime.now()
-            prompt = f"buffer hook fired for [{origin}] at {now.strftime('%Y-%m-%d %H:%M:%S')}"
-
-        # Append a unified diff to the prompt when include_diff is true.
-        include_diff = reaction_config.get("include_diff", False)
-        if include_diff:
-            # Split old and new content into lines for diffing.
-            old_lines = old_text.splitlines()
-            new_lines = new_text.splitlines()
-            fromfile = f"buffer:{old_buffer.name}" if old_buffer else "buffer:?"
-            tofile = f"buffer:{new_buffer.name}"
-
-            # Compute the unified diff and cascade from full diff to opcodes to brief.
-            diff_lines = _compute_unified_diff(old_lines, new_lines, fromfile, tofile)
-
-            # Try the full unified diff first -- attach it to the prompt when it fits within the size threshold.
-            diff_str = _make_full_diff(diff_lines, BufferManager._MAX_CHUNK_CHARS, new_buffer.name)
-            if diff_str is not None:
-                prompt = f"{prompt}{diff_str}"
-            else:
-                # Fall back to the compact opcodes form when the full diff exceeds the threshold.
-                opcodes_str = _make_opcodes_diff(old_lines, new_lines, BufferManager._MAX_CHUNK_CHARS, new_buffer.name)
-                if opcodes_str is not None:
-                    prompt = f"{prompt}{opcodes_str}"
-                else:
-                    # Last resort: emit a counts-only brief diff that never exceeds the threshold.
-                    prompt = f"{prompt}{_make_brief_diff(old_lines, new_lines, new_buffer.name)}"
-
-        # Use the configured persistent_thread_id, or None if absent.
-        persistent_thread_id = reaction_config.get("persistent_thread_id")
-        try:
-            await smart_buffer_manager.notify_agent(prompt, persistent_thread_id=persistent_thread_id)
-        except Exception as exc:
-            await smart_buffer_manager.log("smart_buffer_manager", "error", f"failed to notify agent: {exc}")
-
-    return notify_hook_for_update
+    return dispatch_hook
 
 
-def _make_notify_hook_for_create_or_drop(
+async def _dispatch_reaction(
+    smart_buffer_manager: Any,
     option_buffer: Buffer,
-) -> Callable:
-    """Factory that creates a notify hook for create or drop hook points.
+    old_text: str | None,
+    new_text: str | None,
+) -> str | None:
+    """Dispatch the option buffer's `action` field -- a single action or a list.
 
-    The returned closure has signature (bm, buffer, args) -> None.
-    It reads the `!notify` config from the option buffer at fire time and
-    delivers the notification to the agent.
-    """
-    async def notify_hook_for_create_or_drop(
-        smart_buffer_manager: Any,
-        buffer: Buffer,
-        args: dict[str, Any],
-    ) -> None:
-        # Read the option buffer content fresh and parse it as JSON.
-        try:
-            config = json.loads(option_buffer.get_text())
-        except json.JSONDecodeError as e:
-            await smart_buffer_manager.log("smart_buffer_manager", "error", f"failed to parse option buffer '{option_buffer.name}' as JSON: {e}")
-            return
-
-        # Extract the `!notify` reaction config from the parsed JSON.
-        reaction_config = config.get("!notify", {})
-        if not isinstance(reaction_config, dict):
-            await smart_buffer_manager.log("smart_buffer_manager", "error", f"'!notify' in '{option_buffer.name}' must be a dict -- got {type(reaction_config).__name__}")
-            return
-
-        # Extract the prompt -- use a default hint if absent.
-        prompt = reaction_config.get("prompt")
-        if not prompt:
-            origin = _origin_name_from_option_buffer_name(option_buffer.name)
-            now = datetime.datetime.now()
-            prompt = f"buffer hook fired for [{origin}] at {now.strftime('%Y-%m-%d %H:%M:%S')}"
-
-        # Use the configured persistent_thread_id, or None if absent.
-        persistent_thread_id = reaction_config.get("persistent_thread_id")
-        try:
-            await smart_buffer_manager.notify_agent(prompt, persistent_thread_id=persistent_thread_id)
-        except Exception as exc:
-            await smart_buffer_manager.log("smart_buffer_manager", "error", f"failed to notify agent: {exc}")
-
-    return notify_hook_for_create_or_drop
-
-
-async def _fire_touch_hook(smart_buffer_manager: Any, option_buffer: Buffer) -> None:
-    """Touch the buffer named in the option buffer's `!touch` config.
-
-    An empty write changes no content but fires the target's update hooks --
-    the target's own reactions run exactly as if the buffer had been edited.
+    !notify routes to the smart manager's own delivery: the include_diff
+    change context is smart-manager specific and dies when the notification
+    delivery consolidates into the action machinery. Every other action
+    dispatches through the shared machinery, with the change context bound
+    to the custom function's declared parameters. Returns a custom action's
+    rejection string, so a before hook point can block the operation.
     """
     # Read the option buffer content fresh and parse it as JSON.
     try:
         config = json.loads(option_buffer.get_text())
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as e:
+        await smart_buffer_manager.log("smart_buffer_manager", "error", f"failed to parse option buffer '{option_buffer.name}' as JSON: {e}")
         return
 
-    # Extract the target buffer name from the `!touch` reaction config.
-    reaction_config = config.get("!touch", {}) if isinstance(config, dict) else {}
-    target = reaction_config.get("buffer") if isinstance(reaction_config, dict) else None
-    if not target:
+    # Guard: the action field is mandatory -- the validation guarantees it.
+    if "action" not in config:
+        await smart_buffer_manager.log("smart_buffer_manager", "error", f"'{option_buffer.name}' carries no 'action' field -- nothing to dispatch")
         return
+    actions = config["action"]
+    if not isinstance(actions, list):
+        actions = [actions]
 
-    # Touch: an empty write fires the target's update hooks without changing content.
-    result = await smart_buffer_manager.write_buffer(target, "")
-    if not result.get("ok"):
-        await smart_buffer_manager.log("smart_buffer_manager", "error", f"[!touch] writing '{target}' failed: {result.get('error', 'unknown')}")
+    # The change context the smart manager provides to custom functions.
+    origin_name = _origin_name_from_option_buffer_name(option_buffer.name)
+    context: dict[str, Any] = {"origin": origin_name}
+    if old_text is not None:
+        context["old_text"] = old_text
+    if new_text is not None:
+        context["new_text"] = new_text
 
-
-def _make_touch_hook_for_update(option_buffer: Buffer) -> Callable:
-    """Factory that creates a touch hook for update hook points.
-
-    The returned closure has signature (bm, old_buffer, new_buffer, args) -> None.
-    It reads the `!touch` config from the option buffer at fire time and touches
-    the configured target buffer.
-    """
-    async def touch_hook_for_update(
-        smart_buffer_manager: Any,
-        old_buffer: Buffer,
-        new_buffer: Buffer,
-        args: dict[str, Any],
-    ) -> None:
-        await _fire_touch_hook(smart_buffer_manager, option_buffer)
-
-    return touch_hook_for_update
-
-
-def _make_touch_hook_for_create_or_drop(option_buffer: Buffer) -> Callable:
-    """Factory that creates a touch hook for create or drop hook points.
-
-    The returned closure has signature (bm, buffer, args) -> None.
-    It reads the `!touch` config from the option buffer at fire time and touches
-    the configured target buffer.
-    """
-    async def touch_hook_for_create_or_drop(
-        smart_buffer_manager: Any,
-        buffer: Buffer,
-        args: dict[str, Any],
-    ) -> None:
-        await _fire_touch_hook(smart_buffer_manager, option_buffer)
-
-    return touch_hook_for_create_or_drop
+    # Dispatch in order: !notify routes to the smart delivery, everything
+    # else through the shared machinery. A rejection stops the batch and
+    # propagates to the hook point.
+    for entry in actions:
+        if isinstance(entry, dict) and entry.get("name") == "!notify":
+            await _deliver_notify(smart_buffer_manager, entry, origin_name, old_text, new_text)
+        else:
+            rejection = await fire_action(smart_buffer_manager, entry, origin_name, context=context)
+            if rejection:
+                return rejection
 
 
-def _unregister_reaction(
-    origin_buffer: Buffer,
-    hook_point: HookPoint,
-    reaction_name: str,
-) -> None:
-    """Unregister a single reaction hook from the origin buffer."""
-    origin_buffer.unregister_hook(hook_point, f"{_SMART_BUFFER_PREFIX}{reaction_name}")
-
-
-async def _register_reaction(
+async def _deliver_notify(
     smart_buffer_manager: Any,
-    origin_buffer: Buffer,
-    hook_point: HookPoint,
-    reaction_name: str,
-    option_buffer: Buffer,
+    action: dict[str, Any],
+    origin_name: str,
+    old_text: str | None,
+    new_text: str | None,
 ) -> None:
-    """Resolve a reaction name to its callable and register it as a hook on the origin buffer.
+    """Deliver a `!notify` action with the smart manager's change context.
 
-    For the built-in `!notify` key, the factory creates a notify hook and registers
-    it directly. For named functions, the function manager resolves the callable.
+    The include_diff key appends a unified diff of the change to the prompt --
+    a smart-manager-specific capability that dies when the notification
+    delivery consolidates into the action machinery.
     """
-    # Resolve the callable for this reaction.
-    if reaction_name == "!notify":
-        # The built-in `!notify` uses a factory that reads the option buffer at fire time.
-        if hook_point in (HookPoint.BEFORE_UPDATE_BUFFER, HookPoint.AFTER_UPDATE_BUFFER):
-            callable_hook = _make_notify_hook_for_update(option_buffer)
+    # Skip the notification when the origin buffer content is unchanged --
+    # a no-change write carries no new information.
+    trigger_on_noop = action.get("trigger_on_noop", False)
+    if not trigger_on_noop and old_text is not None and new_text is not None and old_text == new_text:
+        _logger.debug(f"[!notify] origin '{origin_name}' content unchanged -- skipping")
+        return
+
+    # Extract the prompt -- use a default hint if absent.
+    prompt = action.get("prompt")
+    if not prompt:
+        now = datetime.datetime.now()
+        prompt = f"buffer hook fired for [{origin_name}] at {now.strftime('%Y-%m-%d %H:%M:%S')}"
+
+    # Append a unified diff to the prompt when include_diff is true and both
+    # texts are available.
+    if action.get("include_diff") and old_text is not None and new_text is not None:
+        old_lines = old_text.splitlines()
+        new_lines = new_text.splitlines()
+        fromfile = f"buffer:{origin_name}"
+        tofile = f"buffer:{origin_name}"
+
+        # Compute the unified diff and cascade from full diff to opcodes to brief.
+        diff_lines = _compute_unified_diff(old_lines, new_lines, fromfile, tofile)
+
+        # Try the full unified diff first -- attach it to the prompt when it fits within the size threshold.
+        diff_str = _make_full_diff(diff_lines, BufferManager._MAX_CHUNK_CHARS, origin_name)
+        if diff_str is not None:
+            prompt = f"{prompt}{diff_str}"
         else:
-            callable_hook = _make_notify_hook_for_create_or_drop(option_buffer)
+            # Fall back to the compact opcodes form when the full diff exceeds the threshold.
+            opcodes_str = _make_opcodes_diff(old_lines, new_lines, BufferManager._MAX_CHUNK_CHARS, origin_name)
+            if opcodes_str is not None:
+                prompt = f"{prompt}{opcodes_str}"
+            else:
+                # Last resort: emit a counts-only brief diff that never exceeds the threshold.
+                prompt = f"{prompt}{_make_brief_diff(old_lines, new_lines, origin_name)}"
 
-        # Register the notify hook directly on the origin buffer.
-        origin_buffer.register_hook(hook_point, f"{_SMART_BUFFER_PREFIX}{reaction_name}", callable_hook)
-    elif reaction_name == "!touch":
-        # The built-in `!touch` uses a factory that reads the option buffer at fire time.
-        if hook_point in (HookPoint.BEFORE_UPDATE_BUFFER, HookPoint.AFTER_UPDATE_BUFFER):
-            callable_hook = _make_touch_hook_for_update(option_buffer)
-        else:
-            callable_hook = _make_touch_hook_for_create_or_drop(option_buffer)
-
-        # Register the touch hook directly on the origin buffer.
-        origin_buffer.register_hook(hook_point, f"{_SMART_BUFFER_PREFIX}{reaction_name}", callable_hook)
-    else:
-        # Look up the registered function from the function manager.
-        result = smart_buffer_manager.get_function(reaction_name)
-        if not result["ok"]:
-            await smart_buffer_manager.log("smart_buffer_manager", "error", f"the function '{reaction_name}' was not found in the function manager")
-            return
-        callable_hook = result["callable"]
-
-        # Register the resolved callable as a hook on the origin buffer.
-        _register_buffer_hook(origin_buffer, hook_point, reaction_name, callable_hook)
-
-
-def _get_option_buffer_content(
-    option_buffer: Buffer | None,
-) -> dict[str, Any]:
-    """Return the parsed JSON content of an option buffer, or an empty dict if the buffer does not exist."""
-    if option_buffer is None:
-        return {}
-    return json.loads(option_buffer.get_text())
-
-
-def _compute_hook_diffs(
-    old_option_content: dict[str, Any],
-    new_option_content: dict[str, Any],
-) -> tuple[set[str], set[str]]:
-    """Compute which hook functions were added and which were removed between two option buffer states.
-
-    Takes the old and new parsed JSON content from option buffers.
-    Returns the set of functions removed (old \\ new) and the set of functions added (new \\ old).
-    """
-    # Compute the keys to remove (old \ new) and add (new \ old).
-    remove_hooks = set(old_option_content) - set(new_option_content)
-    add_hooks = set(new_option_content) - set(old_option_content)
-    return remove_hooks, add_hooks
-
-
-def _validate_hook_signature(
-    params: list[tuple[str, Any]],
-    data_param_indices: list[int],
-    args_param_index: int,
-    expected_param_count: int,
-    function_name: str,
-) -> str | None:
-    """Validate that a hook callable has the expected signature.
-
-    Args:
-        params: List of (name, Parameter) tuples from inspect.signature().
-        data_param_indices: Which param indices carry the Buffer or str data.
-            All of these must be annotated as either Buffer or str, and all of them
-            must be the SAME type (all Buffer or all str).
-        args_param_index: Which param index carries the dict args. Must be annotated
-            as dict (or a string variant thereof).
-        expected_param_count: Total number of parameters expected.
-        function_name: Name of the function for use in error messages.
-
-    Returns:
-        None if the signature is valid, an error string describing the mismatch otherwise.
-    """
-    # Validate total param count.
-    if len(params) != expected_param_count:
-        return f"[{function_name}] expected {expected_param_count} parameters, got {len(params)}"
-
-    # Validate the args param is annotated as dict.
-    args_annotation = params[args_param_index][1].annotation
-    if args_annotation not in (dict, "dict", Dict, "Dict"):
-        return f"[{function_name}] type hint for parameter {args_param_index + 1} is {args_annotation!r} -- expected dict"
-
-    # Collect the annotations of the data params.
-    data_annotations = {params[i][1].annotation for i in data_param_indices}
-
-    # All data params must be either Buffer or str -- not a mix of both.
-    if not data_annotations.issubset({Buffer, "Buffer"}) and not data_annotations.issubset({str, "str"}):
-        # Format the unexpected annotations for the error message.
-        seen = ", ".join(f"'{a}'" for a in sorted(data_annotations))
-        return f"[{function_name}] data params {data_param_indices} have types [{seen}] -- expected all Buffer or all str"
-
-    return None
-
-
-def _get_data_param_mode(
-    params: list[tuple[str, Any]],
-    data_param_indices: list[int],
-) -> str:
-    """Return 'buffer' if data params are Buffer-annotated, 'str' if str-annotated.
-
-    Call this only after _validate_hook_signature has confirmed all data params share one type.
-    """
-    # Inspect the first data param to determine the shared mode.
-    first_annotation = params[data_param_indices[0]][1].annotation
-    return "buffer" if first_annotation in (Buffer, "Buffer") else "str"
-
-
-def _register_buffer_hook(
-    origin_buffer: Buffer,
-    hook_point: HookPoint,
-    function_name: str,
-    callable_hook: Callable,
-) -> str | None:
-    # Inspect the callable's signature to decide direct registration or text-wrapping.
-    sig = inspect.signature(callable_hook)
-    params = list(sig.parameters.items())
-
-    # Validate the signature -- fail fast if unexpected.
-    # Delegate to the generic validator with the right param layout for each hook family.
-    if hook_point in (HookPoint.BEFORE_UPDATE_BUFFER, HookPoint.AFTER_UPDATE_BUFFER):
-        # UPDATE: data params are [1, 2] (old and new buffer), args is [3].
-        error = _validate_hook_signature(
-            params=params,
-            data_param_indices=[1, 2],
-            args_param_index=3,
-            expected_param_count=4,
-            function_name=function_name,
-        )
-        if error:
-            raise RuntimeError(f"[{function_name}] signature mismatch at registration -- this should have been caught by the guard")
-
-        # Determine the data param mode to decide direct vs. wrapped registration.
-        data_mode = _get_data_param_mode(params, [1, 2])
-
-        # Buffer-annotated: register directly -- no conversion needed.
-        if data_mode == "buffer":
-            origin_buffer.register_hook(hook_point, f"{_SMART_BUFFER_PREFIX}{function_name}", callable_hook)
-
-        # str-annotated: wrap to extract buffer text before forwarding.
-        else:
-            # Wrap the str-annotated callable so it receives text instead of buffer objects.
-            def wrapped_update_hook(bm: Any, old_buffer: Buffer, new_buffer: Buffer, args: dict[str, Any]) -> Any:
-                return callable_hook(bm, old_buffer.get_text(), new_buffer.get_text(), args)
-            origin_buffer.register_hook(hook_point, f"{_SMART_BUFFER_PREFIX}{function_name}", wrapped_update_hook)
-
-    elif hook_point in (HookPoint.BEFORE_DROP_BUFFER, HookPoint.AFTER_DROP_BUFFER):
-        # DROP: data param is [1] (the buffer being dropped), args is [2].
-        error = _validate_hook_signature(
-            params=params,
-            data_param_indices=[1],
-            args_param_index=2,
-            expected_param_count=3,
-            function_name=function_name,
-        )
-        if error:
-            raise RuntimeError(f"[{function_name}] signature mismatch at registration -- this should have been caught by the guard")
-
-        # Determine the data param mode to decide direct vs. wrapped registration.
-        data_mode = _get_data_param_mode(params, [1])
-
-        # Buffer-annotated: register directly -- buffer is still valid at fire time.
-        if data_mode == "buffer":
-            origin_buffer.register_hook(hook_point, f"{_SMART_BUFFER_PREFIX}{function_name}", callable_hook)
-
-        # str-annotated: the buffer is already gone -- pass empty string as the data value.
-        else:
-            # Wrap the str-annotated callable -- buffer is gone at fire time, so forward empty string.
-            def wrapped_drop_hook(bm: Any, buffer: Buffer, args: dict[str, Any]) -> Any:
-                return callable_hook(bm, "", args)
-            origin_buffer.register_hook(hook_point, f"{_SMART_BUFFER_PREFIX}{function_name}", wrapped_drop_hook)
+    # Deliver to the configured conversation, or None if absent.
+    try:
+        await smart_buffer_manager.notify_agent(prompt, persistent_thread_id=action.get(PERSISTENT_THREAD_ID_FIELD))
+    except Exception as exc:
+        await smart_buffer_manager.log("smart_buffer_manager", "error", f"failed to notify agent: {exc}")
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -688,155 +459,35 @@ async def before_update_option_buffer(
 ) -> str | None:
     """Validate an option buffer update before it is applied.
 
-    Checks that the new option buffer contains valid JSON and that every
-    function named in the config is registered in the function manager and
-    has a signature compatible with the target hook point.
-    Returns an error message if validation fails (blocking the update), or
-    None to allow the update to proceed.
+    The option buffer carries its action(s) under the `action` key -- a single
+    action config or a list of them, validated and prepared by the action
+    machinery (the persistent thread ID injection included). Returns an error
+    message if validation fails (blocking the update), or None to allow the
+    update to proceed.
     """
     # Read the new buffer content for validation.
     new_text = new_option_buffer.get_text()
     if not new_text:
         return  # Empty buffer -- allow.
 
-    # Parse the JSON config to get the function names.
+    # Parse the JSON config.
     try:
         config = json.loads(new_text)
     except json.JSONDecodeError as e:
         return f"[{new_option_buffer.name}] contains malformed JSON: {e} -- rejecting update"
 
-    # Reject if any named function is not registered.
-    for reaction_name in config:
-        # The built-in `!notify` and `!touch` keys are always allowed -- they do not need to be registered.
-        if reaction_name in ("!notify", "!touch"):
-            continue
+    # The `action` field is the one mandatory key -- the machinery validates
+    # the action's shape, injects the persistent thread ID, and verifies the
+    # custom function's signature against the context this hook point provides.
+    if "action" not in config:
+        return f"[{new_option_buffer.name}] action is required -- a single action config or a list of them"
 
-        # Reject the update if the named function is not registered in the function manager.
-        result = smart_buffer_manager.get_function(reaction_name)
-        if not result["ok"]:
-            return f"Function '{reaction_name}' is not registered. Cannot apply before_update."
-
-    # Get the old and new option buffer content as dictionaries.
-    old_option_content = _get_option_buffer_content(old_option_buffer)
-    new_option_content = _get_option_buffer_content(new_option_buffer)
-
-    # If `!notify` is in the config and has no persistent_thread_id, inject the current thread ID.
-    # Reject the update if no current thread ID is available (outside a running session).
-    if "!notify" in new_option_content:
-        reaction_config = new_option_content["!notify"]
-
-        # Reject if the reaction config is not a dictionary.
-        if not isinstance(reaction_config, dict):
-            await smart_buffer_manager.log("smart_buffer_manager", "error", f"'!notify' in '{new_option_buffer.name}' must be a dict -- got {type(reaction_config).__name__}")
-            return f"[!notify] reaction config must be a dictionary -- got {type(reaction_config).__name__}"
-
-        # Only inject if the config has no explicit thread ID.
-        if "persistent_thread_id" not in reaction_config:
-            # Resolve the current conversation thread.
-            current = smart_buffer_manager.get_current_thread_id()
-            if current is None:
-                await smart_buffer_manager.log("smart_buffer_manager", "error", f"cannot determine the current thread ID for '!notify' in '{new_option_buffer.name}' -- update rejected (not inside a running session?)")
-                return f"[!notify] cannot determine current thread ID -- update rejected (not inside a running session?)"
-
-            # Inject the resolved thread ID so the notification goes to the current conversation.
-            reaction_config["persistent_thread_id"] = current
-
-            # Patch the buffer's lines in place before the update commits.
-            patched_text = json.dumps(new_option_content, indent=2) + "\n"
-            new_option_buffer.set_text(patched_text)
-
-    # Validate the `!touch` reaction config when present.
-    if "!touch" in new_option_content:
-        reaction_config = new_option_content["!touch"]
-
-        # Reject if the reaction config is not a dictionary.
-        if not isinstance(reaction_config, dict):
-            await smart_buffer_manager.log("smart_buffer_manager", "error", f"'!touch' in '{new_option_buffer.name}' must be a dict -- got {type(reaction_config).__name__}")
-            return f"[!touch] reaction config must be a dictionary -- got {type(reaction_config).__name__}"
-
-        # Reject when the target buffer field is absent or not a non-empty string.
-        target = reaction_config.get("buffer")
-        if not isinstance(target, str) or not target.strip():
-            return f"[!touch] reaction config requires a non-empty 'buffer' field"
-
-    # Validate signatures of all functions being registered.
-    # Compute which functions are being added (new \ old) vs removed (old \ new).
-    remove_hooks, add_hooks = _compute_hook_diffs(old_option_content, new_option_content)
-    if not add_hooks:
-        return  # No new functions -- nothing to validate.
-
-    # Determine the hook point for this option type.
-    option_type = _option_type_from_option_buffer_name(new_option_buffer.name)
-    hook_point = _OPTION_TYPE_TO_HOOK_POINT[option_type]
-
-    # For each function, verify the signature matches what this hook point expects.
-    for reaction_name in add_hooks:
-        # The built-in `!notify` key requires no function registration -- only config validation.
-        if reaction_name == "!notify":
-            # Extract the `!notify` config dict from the option buffer content.
-            new_option_content = _get_option_buffer_content(new_option_buffer)
-            reaction_config = new_option_content.get("!notify", {})
-
-            # Reject if the config is not a dictionary -- it must be a JSON object.
-            if not isinstance(reaction_config, dict):
-                return f"[!notify] reaction config must be a dictionary -- got {type(reaction_config).__name__}"
-
-            # Validate that only the expected keys are present
-            # -- prompt, include_diff, persistent_thread_id, description.
-            for key in reaction_config:
-                if key not in ("prompt", "include_diff", "persistent_thread_id", "description"):
-                    return f"[!notify] unexpected key '{key}' -- expected prompt, include_diff, persistent_thread_id, or description"
-
-            # Config is valid -- skip further function-based validation since `!notify` is a built-in.
-            continue
-
-        # The `!touch` built-in requires no function registration -- only config validation.
-        if reaction_name == "!touch":
-            # Extract the `!touch` config dict from the option buffer content.
-            new_option_content = _get_option_buffer_content(new_option_buffer)
-            reaction_config = new_option_content.get("!touch", {})
-
-            # Reject if the config is not a dictionary or lacks a target buffer.
-            if not isinstance(reaction_config, dict):
-                return f"[!touch] reaction config must be a dictionary -- got {type(reaction_config).__name__}"
-            target = reaction_config.get("buffer")
-            if not isinstance(target, str) or not target.strip():
-                return f"[!touch] reaction config requires a non-empty 'buffer' field"
-
-            # Config is valid -- skip further function-based validation since `!touch` is a built-in.
-            continue
-
-        # The reaction is a named hook function -- look it up and validate its signature.
-        result = smart_buffer_manager.get_function(reaction_name)
-        callable_hook = result["callable"]
-        sig = inspect.signature(callable_hook)
-        params = list(sig.parameters.items())
-
-        # Validate the signature against the hook point's expectations.
-        if hook_point in (HookPoint.BEFORE_UPDATE_BUFFER, HookPoint.AFTER_UPDATE_BUFFER):
-            # UPDATE hooks: params are (bm, old_buffer, new_buffer, args) -- data params are [1, 2].
-            error = _validate_hook_signature(
-                params=params,
-                data_param_indices=[1, 2],
-                args_param_index=3,
-                expected_param_count=4,
-                function_name=reaction_name,
-            )
-            if error:
-                return error
-
-        # Validate for DROP hooks.
-        elif hook_point in (HookPoint.BEFORE_DROP_BUFFER, HookPoint.AFTER_DROP_BUFFER):
-            # DROP hooks: params are (bm, buffer, args) -- data param is [1].
-            error = _validate_hook_signature(
-                params=params,
-                data_param_indices=[1],
-                args_param_index=2,
-                expected_param_count=3,
-                function_name=reaction_name,
-            )
-            if error:
-                return error
+    hook_point = _OPTION_TYPE_TO_HOOK_POINT[_option_type_from_option_buffer_name(new_option_buffer.name)]
+    if hook_point in (HookPoint.BEFORE_UPDATE_BUFFER, HookPoint.AFTER_UPDATE_BUFFER):
+        context_types = {"origin": "str", "old_text": "str", "new_text": "str"}
+    else:
+        context_types = {"origin": "str"}
+    return validate_and_prepare_action_config(smart_buffer_manager, new_option_buffer, config, config["action"], context_types)
 
 
 async def after_drop_origin_buffer(
@@ -871,10 +522,11 @@ async def after_update_option_buffer(
     new_option_buffer: Buffer | None,
     args: dict[str, Any],
 ) -> None:
-    """Read the option buffer and apply its configuration as hooks on the origin buffer.
+    """Register the reaction dispatch hook on the origin buffer.
 
-    On creation old_option_buffer is None -- nothing to unregister.
-    On update the old_option_buffer config is unregistered before the new one is registered.
+    The dispatch hook reads the option buffer's `action` field fresh at fire
+    time, so every creation or update simply overwrites the hook with a fresh
+    closure -- no per-reaction diffing is needed.
     """
     # Guard -- validate this is actually a smart option buffer.
     option_buffer_name = (new_option_buffer.name if new_option_buffer is not None else old_option_buffer.name)
@@ -895,23 +547,23 @@ async def after_update_option_buffer(
         await smart_buffer_manager.log("smart_buffer_manager", "warning", f"the origin buffer '{origin_name}' was not found")
         return
 
-    # Get the old and new option buffer content.
-    old_option_content = _get_option_buffer_content(old_option_buffer)
-    new_option_content = _get_option_buffer_content(new_option_buffer)
-
-    # Compute the keys to remove (old \ new) and add (new \ old).
-    remove_hooks, add_hooks = _compute_hook_diffs(old_option_content, new_option_content)
-
-    # Get the hook point on which to register / unregister the hooks.
+    # Get the hook point on which to register / unregister the dispatch hook.
     hook_point = _OPTION_TYPE_TO_HOOK_POINT[option_type]
 
-    # Unregister hooks which have been removed from the option buffer.
-    for reaction_name in remove_hooks:
-        _unregister_reaction(origin_buffer, hook_point, reaction_name)
+    # A dropped option buffer (new is None) unregisters the dispatch hook --
+    # the origin must not fire reactions for a config that no longer exists.
+    if new_option_buffer is None:
+        origin_buffer.unregister_hook(hook_point, _DISPATCH_HOOK_NAME)
+        return
 
-    # Register hooks which have been added from the option buffer.
-    for reaction_name in add_hooks:
-        await _register_reaction(smart_buffer_manager, origin_buffer, hook_point, reaction_name, new_option_buffer)
+    # Register the dispatch hook -- overwritten with a fresh closure on every
+    # creation or update of the option buffer.
+    origin_buffer.register_hook(
+        hook_point,
+        _DISPATCH_HOOK_NAME,
+        _make_dispatch_hook(new_option_buffer, hook_point),
+        overwrite_existing=True,
+    )
 
 
 # onBufferCreatedHook -- apply the new option buffer config to the origin immediately.
@@ -943,7 +595,7 @@ async def after_create_option_buffer(
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-class SmartBufferManager(Logohr, OptionBufferManager, FunctionManager, AgenticObject):
+class SmartBufferManager(FunctionCaller, Logohr, OptionBufferManager, FunctionManager, AgenticObject):
     """I can register hooks (functions) on before or after changes to buffers..
     "doc:buffer_hooks" holds details."""
 
@@ -952,6 +604,9 @@ class SmartBufferManager(Logohr, OptionBufferManager, FunctionManager, AgenticOb
 
         # Seed the schema documentation buffer.
         self._create_buffer(_SMART_BUFFER_DOC_BUFFER, text=_SMART_BUFFER_DOC)
+
+        # Seed the canonical actions documentation -- idempotent across hosts.
+        ensure_action_doc(self)
 
         # Register guard on create to validate before the buffer is created.
         self.register_buffer_pattern_hook(

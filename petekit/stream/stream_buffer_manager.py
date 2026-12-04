@@ -61,7 +61,9 @@ Negative floats are relative to the last entry. Positive floats are absolute Uni
 
 The `my_buffer[stream]` option buffer registers a pre-update hook that rejects any write
 that removes or replaces existing content. The update must be a pure append —
-new text must start with the old text.
+new text must start with the old text. The one exception is an empty overwrite:
+`create_buffer(name, text="", overwrite=True)` clears the stream — previous
+content is dropped and the stream then behaves like a freshly created one.
 
 ### Window
 
@@ -140,18 +142,26 @@ def _enforce_append_only(
     new_buffer: Buffer,
     args: dict[str, Any],
 ) -> str | None:
-    """Reject any update that is not a pure append, then apply the stream window.
+    """Reject any update that is not a pure append or a clear, then apply the stream window.
 
     The update is append-only when new_buffer's full text starts with
     old_buffer's full text — no prior content is removed or replaced.
     Additionally, new_buffer must end with a trailing newline to maintain
-    buffer consistency. Once the update is validated, the window cuts the
-    oldest lines from new_buffer so the stream never exceeds its maximum
-    number of lines — new_buffer is the proposed state that gets committed.
+    buffer consistency. The one sanctioned exception is an empty new state:
+    it clears the stream, publishing no appended lines to the update args.
+    Once the update is validated, the window cuts the oldest lines from
+    new_buffer so the stream never exceeds its maximum number of lines —
+    new_buffer is the proposed state that gets committed.
     """
     # Capture the full text of both states to compare containment.
     old_text = old_buffer.get_text()
     new_text = new_buffer.get_text()
+
+    # An empty new state is a sanctioned stream clear -- no lines are
+    # appended, so the dispatch consumers are told exactly that.
+    if new_text == "":
+        args["_stream_appended_lines"] = []
+        return None
 
     # Reject if new text does not start with old text — content was removed or replaced.
     if not new_text.startswith(old_text):

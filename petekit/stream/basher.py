@@ -10,6 +10,7 @@ import signal
 import subprocess
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from peteos.oap.agentic_object import AgenticObject
@@ -30,6 +31,10 @@ _BASH_PROCESS_PATTERN = r"^bash:[^:\[\]]+$"
 # New-flow: arbitrary script buffer with [bash] option buffer trigger.
 _BASH_SUFFIX = "[bash]"
 _BASH_OPTION_BUFFER_PATTERN = rf".+\[{_BASH_SUFFIX[1:-1]}\]$"
+
+# The [bash] option buffer config fields -- currently one option:
+# append_streams (bool) keeps previous output on respawn below a separator.
+_BASH_OPTION_VALID_FIELDS = {"append_streams"}
 
 _BASH_MANAGER_DOC = f"""\
 ## Bash Process Manager
@@ -62,6 +67,14 @@ The system creates four stream buffers automatically:
 The process starts as soon as the `[bash]` option buffer is created.
 The origin buffer (`my-script.sh`) is left intact while the process runs.
 
+The option buffer's JSON config currently supports one option:
+
+- `append_streams` — optional, boolean (default `false`). Controls what a
+  respawn does with the stdout and stderr buffers: by default they are
+  overwritten from scratch. Set `{{"append_streams": true}}` to keep the
+  previous run's output — new output appends below a `--- respawned ---`
+  separator. Unknown config fields are rejected.
+
 ### Send input to a running process
 
 Write to the `<origin>:stdin` buffer. Each line you write is forwarded to the
@@ -82,20 +95,27 @@ Read the `<origin>:status` buffer. It contains JSON:
     "pid": 42,
     "title": "my-script.sh",
     "running": true,
+    "started": "2026-12-04T13:50:24",
+    "stopped": null,
     "exit_code": null
 }}
 ```
 
-When the process exits, `running` becomes `false` and `exit_code` is set.
+When the process exits, `running` becomes `false`, `exit_code` is set, and
+`stopped` carries the exit time. `started` holds the process start time.
 
 ### Re-run a finished process
 
 Touch the `<origin>[bash]` option buffer (e.g., do a no-op write to it) to
 start a new run after the process finished. The script is re-read from the
-origin buffer, so script edits take effect on the next run. The stdout,
-stderr, and stdin streams are kept: new output appends below a
-`--- respawned ---` separator, so previous results stay readable. Touching
+origin buffer, so script edits take effect on the next run. Touching
 while the process is still running is rejected.
+
+By default the stdout and stderr buffers are overwritten from scratch on
+respawn — the new run's output replaces the old. With `{{"append_streams":
+true}}` in the option config, the previous output is kept and the new output
+appends below a `--- respawned ---` separator. The stdin buffer is kept in
+both modes.
 
 ### Stop a process
 
@@ -117,7 +137,7 @@ with their process IDs, titles, commands, and working directories.
 
 - The script buffer can have any name (e.g. `deploy.sh`, `build.sh`)
 - The `[bash]` option buffer must be created after the script buffer exists
-- Commands run in the current working directory
+- Scripts run with `/bin/bash` in the current working directory
 - Only one process can run per script buffer at a time
 """
 
@@ -142,6 +162,8 @@ class BashHandle:
     status_buffer: str = ""
     closed: bool = False
     exit_code: int | None = None
+    started: str | None = None
+    stopped: str | None = None
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -293,6 +315,8 @@ async def _bash_read_loop(basher, handle: BashHandle) -> None:
                     "pid": handle.process.pid if handle.process else None,
                     "title": handle.title,
                     "running": False,
+                    "started": handle.started,
+                    "stopped": datetime.now().isoformat(timespec="seconds"),
                     "exit_code": handle.exit_code,
                 },
                 indent=2,
@@ -403,7 +427,7 @@ async def after_create_bash_buffer(
     process: asyncio.subprocess.Process | None = None
     try:
         process = await asyncio.create_subprocess_exec(
-            "/bin/sh",
+            "/bin/bash",
             "-c",
             command,
             stdin=subprocess.PIPE,
@@ -425,13 +449,15 @@ async def after_create_bash_buffer(
         stdout_buffer=stdout_name,
         stderr_buffer=stderr_name,
         status_buffer=status_name,
+        started=datetime.now().isoformat(timespec="seconds"),
     )
     basher.bash_processes[title] = handle
     handle.task = asyncio.create_task(_bash_read_loop(basher, handle))
 
     # Seed the status buffer and refresh the system process list.
     status_content = json.dumps(
-        {"pid": process.pid, "title": title, "command": command, "running": True, "exit_code": None},
+        {"pid": process.pid, "title": title, "command": command, "running": True,
+         "started": handle.started, "stopped": None, "exit_code": None},
         indent=2,
     ) + "\n"
     await basher.create_buffer(status_name, text=status_content)
@@ -486,6 +512,27 @@ async def after_drop_bash_buffer(
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
+def _validate_bash_option_config(config: dict) -> str | None:
+    """Validate the [bash] option buffer config against the allowed fields.
+
+    The config currently carries one option: append_streams (bool, default
+    False) -- when True, a respawn appends the new run's output below a
+    separator instead of overwriting the stdout/stderr buffers from scratch.
+    Returns an error string on violation, None when the config is acceptable.
+    """
+    # Reject keys outside the allowlist -- typos must fail loudly.
+    unknown = {key for key in config if key not in _BASH_OPTION_VALID_FIELDS}
+    if unknown:
+        return f"unknown config fields: {', '.join(sorted(unknown))}"
+
+    # Reject a non-boolean append_streams -- silent coercion hides typos.
+    append_streams = config.get("append_streams")
+    if append_streams is not None and not isinstance(append_streams, bool):
+        return f"append_streams must be a boolean -- got {type(append_streams).__name__}"
+
+    return None
+
+
 async def _before_create_bash_option(
     basher: Basher,
     buffer: Buffer,
@@ -497,6 +544,11 @@ async def _before_create_bash_option(
         config = json.loads(buffer.get_text())
     except json.JSONDecodeError as e:
         return f"[_before_create_bash_option] option buffer is not valid JSON: {e}"
+
+    # Validate the config fields before anything consumes them.
+    error = _validate_bash_option_config(config)
+    if error:
+        return f"[_before_create_bash_option] {error}"
 
     # Derive the origin buffer name from the option buffer name.
     origin_name = _origin_name_from_option_buffer_name(buffer.name)
@@ -535,12 +587,15 @@ async def _spawn_bash_process(
     origin_name: str,
     script: str,
     respawn: bool = False,
+    append_streams: bool = False,
 ) -> str | None:
     """Fork the subprocess for an origin script and wire its stream buffers.
 
     Called from the AFTER_CREATE hook on first start and from the AFTER_UPDATE
-    hook on respawn. The stdout/stderr/stdin streams survive a respawn -- new
-    output appends below a separator line, so previous results stay readable.
+    hook on respawn. By default the stdout/stderr buffers are overwritten from
+    scratch so the new run owns them; with append_streams the previous run's
+    output is kept and the new output appends below a separator line. The
+    stdin buffer survives both modes -- it holds the input history.
     Returns an error string on failure, None on success.
     """
     # Guard: do not spawn if a process for this origin is already running.
@@ -559,8 +614,15 @@ async def _spawn_bash_process(
         if basher.get_buffer(buf_name) is None:
             await basher.create_stream_buffer(buf_name)
 
-    # Mark the run boundary on respawn -- the previous run's output stays readable above the separator.
-    if respawn:
+    # Overwrite mode (default): the new run owns stdout/stderr from scratch --
+    # previous output is dropped. Append mode keeps it below a separator line.
+    if not append_streams:
+        for buf_name in (stdout_name, stderr_name):
+            # An empty overwrite is the sanctioned stream clear.
+            clear_result = await basher.create_buffer(buf_name, text="", overwrite=True)
+            if not clear_result.get("ok"):
+                return f"failed to clear stream buffer '{buf_name}': {clear_result.get('error')}"
+    elif respawn:
         await basher.write_buffer(stdout_name, "\n--- respawned ---\n")
 
     # Get the stdin buffer to attach the forward hook.
@@ -590,7 +652,7 @@ async def _spawn_bash_process(
     process: asyncio.subprocess.Process | None = None
     try:
         process = await asyncio.create_subprocess_exec(
-            "/bin/sh",
+            "/bin/bash",
             "-c",
             script,
             stdin=subprocess.PIPE,
@@ -612,13 +674,15 @@ async def _spawn_bash_process(
         stdout_buffer=stdout_name,
         stderr_buffer=stderr_name,
         status_buffer=status_name,
+        started=datetime.now().isoformat(timespec="seconds"),
     )
     basher.bash_processes[origin_name] = handle
     handle.task = asyncio.create_task(_bash_read_loop(basher, handle))
 
     # Seed the status buffer with the new process state -- overwrite covers the respawn case.
     status_content = json.dumps(
-        {"pid": process.pid, "title": origin_name, "running": True, "exit_code": None},
+        {"pid": process.pid, "title": origin_name, "running": True,
+         "started": handle.started, "stopped": None, "exit_code": None},
         indent=2,
     ) + "\n"
     await basher.create_buffer(status_name, text=status_content, overwrite=True)
@@ -647,9 +711,13 @@ async def _after_create_bash_option(
         _logger.error(f"[_after_create_bash_option] origin buffer '{origin_name}' not found")
         return None
 
+    # Read the run mode from the option config -- the before hook validated it.
+    config = json.loads(buffer.get_text())
+    append_streams = config.get("append_streams", False)
+
     # Extract the script and fork the process.
     script = origin_buffer.get_text().strip()
-    error = await _spawn_bash_process(basher, origin_name, script, respawn=False)
+    error = await _spawn_bash_process(basher, origin_name, script, respawn=False, append_streams=append_streams)
     if error:
         return f"[_after_create_bash_option] {error}"
     return None
@@ -668,9 +736,14 @@ async def _before_update_bash_option(
     """
     # Parse the JSON config from the option buffer.
     try:
-        json.loads(new_buffer.get_text())
+        config = json.loads(new_buffer.get_text())
     except json.JSONDecodeError as e:
         return f"[_before_update_bash_option] option buffer is not valid JSON: {e}"
+
+    # Validate the config fields before the running guard evaluates the touch.
+    error = _validate_bash_option_config(config)
+    if error:
+        return f"[_before_update_bash_option] {error}"
 
     # Derive the origin buffer name from the option buffer name.
     origin_name = _origin_name_from_option_buffer_name(new_buffer.name)
@@ -715,7 +788,13 @@ async def _after_update_bash_option(
         return None
     script = origin_buffer.get_text().strip()
 
-    error = await _spawn_bash_process(basher, origin_name, script, respawn=handle is not None)
+    # Read the run mode from the option config -- the before hook validated it.
+    config = json.loads(new_buffer.get_text())
+    append_streams = config.get("append_streams", False)
+
+    error = await _spawn_bash_process(
+        basher, origin_name, script, respawn=handle is not None, append_streams=append_streams,
+    )
     if error:
         _logger.error(f"[_after_update_bash_option] respawn failed for '{origin_name}': {error}")
     return None
