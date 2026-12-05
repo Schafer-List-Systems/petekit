@@ -21,7 +21,7 @@ from petekit.utils.web_utils import (
 )
 from petekit.utils.text_formatters import format_dict_list_for_buffer
 
-from .buffer_manager import BufferManager
+from petekit.text.buffer_manager import BufferManager
 
 
 class WebScraper(BufferManager, AgenticObject):

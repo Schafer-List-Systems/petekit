@@ -1,7 +1,6 @@
 from petekit.graph import Grapher, PetriNetor
 from petekit.text import (
     TextEditor,
-    WebScraper,
     BufferManager,
     ChangeLogger,
     Croner,
@@ -27,7 +26,7 @@ from petekit.image import (
 from petekit.log import Logohr
 from petekit.reflection import SelfReflector
 from petekit.function import FunctionCaller, FunctionCompiler, FunctionManager, MCPClient
-from petekit.connectivity import Dashboarder, IMAPer, Mailer
+from petekit.connectivity import Dashboarder, IMAPer, Mailer, WebScraper
 from petekit.productivity import AgentWhisperer, RAGer, WhisperRAGer
 from petekit.numpy_buffer_manager import NumPyBufferManager
 from petekit.numpy_meta_buffer_manager import NumPyMetaBufferManager

@@ -13,7 +13,7 @@ sys.path.insert(0, "/home/frygge/projects/AIOS/peteos-kit")
 sys.path.insert(0, "/home/frygge/projects/AIOS/private/petekit/src/peteos/peteos")
 
 from petekit.connectivity.web_server import create_server, get_server, unregister_server
-from petekit.text.web_scraper import WebScraper
+from petekit.connectivity.web_scraper import WebScraper
 
 SAMPLE_HTML = "<html><body><a href='http://x'>link text</a><div>hello</div></body></html>"
 
@@ -47,7 +47,7 @@ class TestWebLoadRaw:
 
     async def test_fetch_error_propagates(self, scraper, monkeypatch):
         monkeypatch.setattr(
-            "petekit.text.web_scraper._fetch_html",
+            "petekit.connectivity.web_scraper._fetch_html",
             lambda url, timeout=15: "Error: connection refused",
         )
 
@@ -58,11 +58,11 @@ class TestWebLoadRaw:
 
     async def test_load_stores_formatted_buffer_keyed_by_url(self, scraper, monkeypatch):
         monkeypatch.setattr(
-            "petekit.text.web_scraper._fetch_html",
+            "petekit.connectivity.web_scraper._fetch_html",
             lambda url, timeout=15: SAMPLE_HTML,
         )
         monkeypatch.setattr(
-            "petekit.text.web_scraper._format_for_buffer",
+            "petekit.connectivity.web_scraper._format_for_buffer",
             lambda html: "formatted: " + html,
         )
 
@@ -84,11 +84,11 @@ class TestWebRender:
 
     async def test_render_stores_buffer_keyed_by_url(self, scraper, monkeypatch):
         monkeypatch.setattr(
-            "petekit.text.web_scraper._render_chrome",
+            "petekit.connectivity.web_scraper._render_chrome",
             lambda url, timeout=30: SAMPLE_HTML,
         )
         monkeypatch.setattr(
-            "petekit.text.web_scraper._format_for_buffer",
+            "petekit.connectivity.web_scraper._format_for_buffer",
             lambda html: "rendered: " + html,
         )
 
