@@ -72,7 +72,7 @@ class TestEmbedViaApiErrorSurfacing:
         assert not result["ok"]
         assert "embedding API returned 500" in result["error"]
 
-DOC_BUFFER = "doc:rager"
+DOC_BUFFER = "doc/rager"
 
 
 def _valid_config() -> str:

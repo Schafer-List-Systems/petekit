@@ -14,7 +14,7 @@ sys.path.insert(0, "/home/frygge/projects/AIOS/private/petekit/src/peteos/peteos
 from petekit.productivity.agent_whisperer import AgentWhisperer
 
 SCOPE = "whisperer"
-DOC_BUFFER = "doc:whisperer"
+DOC_BUFFER = "doc/whisperer"
 
 
 def _config_buffer_name(tag: str) -> str:
@@ -60,7 +60,7 @@ class TestConfigGuard:
         assert "not registered" in result["error"]
 
     async def test_non_list_roles_rejected(self, whisperer):
-        config = json.dumps({"action": "<doc:whisperer", "filter": {"roles": "user"}})
+        config = json.dumps({"action": "<doc/whisperer", "filter": {"roles": "user"}})
 
         result = await whisperer.create_buffer(_config_buffer_name("t"), text=config)
 
@@ -68,7 +68,7 @@ class TestConfigGuard:
         assert "must be a list" in result["error"]
 
     async def test_non_int_max_chars_rejected(self, whisperer):
-        config = json.dumps({"action": "<doc:whisperer", "max_chars": "many"})
+        config = json.dumps({"action": "<doc/whisperer", "max_chars": "many"})
 
         result = await whisperer.create_buffer(_config_buffer_name("t"), text=config)
 
@@ -78,7 +78,7 @@ class TestConfigGuard:
 
 class TestTagLifecycle:
     async def test_config_creation_registers_tag(self, whisperer):
-        config = json.dumps({"action": "<doc:whisperer"})
+        config = json.dumps({"action": "<doc/whisperer"})
         tag = "memory"
 
         result = await whisperer.create_buffer(_config_buffer_name(tag), text=config)
@@ -87,7 +87,7 @@ class TestTagLifecycle:
         assert tag in whisperer._whisperers
 
     async def test_config_drop_unregisters_tag(self, whisperer):
-        await whisperer.create_buffer(_config_buffer_name("memory"), text=json.dumps({"action": "<doc:whisperer"}))
+        await whisperer.create_buffer(_config_buffer_name("memory"), text=json.dumps({"action": "<doc/whisperer"}))
 
         await whisperer.drop_buffer(_config_buffer_name("memory"))
 

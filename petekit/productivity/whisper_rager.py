@@ -6,7 +6,7 @@ from typing import Any
 from peteos.oap.agentic_object import AgenticObject
 
 from petekit.productivity.agent_whisperer import AgentWhisperer, WhispererHintHook
-from petekit.productivity.rager import RAGer, _RAGER_DOC_BUFFER
+from petekit.productivity.rager import RAGer, _RAGER_DOC_BUFFER, _sibling_buffer_name
 
 
 _logger = logging.getLogger("whisperer_rager")
@@ -18,7 +18,7 @@ _logger = logging.getLogger("whisperer_rager")
 
 
 _WHISPERER_RAGER_SCOPE = "whisper_rager"
-_WHISPERER_RAGER_DOC_BUFFER = "doc:whisper_rager"
+_WHISPERER_RAGER_DOC_BUFFER = "doc/whisper_rager"
 _QUERY_RAG_NAME = "query_rag"
 
 _WHISPERER_RAGER_DOC = f"""\
@@ -94,6 +94,21 @@ def _make_rag_query_action(
         # Set the query name for this session.
         query_name = "current_whisperer"
 
+        # Resolve the index in the live registry -- unknown indices fail here.
+        rag_index = whisper_rager._rag_indexes.get(index_name)
+        if rag_index is None:
+            _logger.error(f"[WhisperRAGer] !{_QUERY_RAG_NAME} index '{index_name}' is not active")
+            return None
+
+        # Build the query and result buffer names as siblings of the index's
+        # config buffer, so they follow the index's own separator style.
+        config_buffer_name = rag_index.config.get("config_buffer_name", "")
+        query_buffer_name = _sibling_buffer_name(config_buffer_name, "query", query_name)
+        result_buffer_name = _sibling_buffer_name(config_buffer_name, "result", query_name)
+        if query_buffer_name is None or result_buffer_name is None:
+            _logger.error(f"[WhisperRAGer] !{_QUERY_RAG_NAME} index '{index_name}' has no usable config buffer name")
+            return None
+
         # Extract the text and thinking parts from the message content.
         content = msg_dict.get("content", [])
         relevant_types = ("text", "thinking")
@@ -120,7 +135,7 @@ def _make_rag_query_action(
         # Create the query buffer so the RAGer system picks it up and processes it.
         import json
         create_result = await whisper_rager.create_buffer(
-            name=f"rag:{index_name}:query:{query_name}",
+            name=query_buffer_name,
             text=json.dumps(query_data),
             overwrite=True,
         )
@@ -130,7 +145,7 @@ def _make_rag_query_action(
 
         # Read and return the result buffer content.
         result = await whisper_rager.read_buffer(
-            name=f"rag:{index_name}:result:{query_name}",
+            name=result_buffer_name,
             raw=True,
         )
         if isinstance(result, dict) and not result.get("ok", False):
@@ -155,7 +170,7 @@ def _make_rag_query_action(
 
 class WhisperRAGer(RAGer, AgentWhisperer, AgenticObject):
     """I combine RAG indexing and search with automatic message augmentation.
-    `doc:whisperer_rager` holds details.
+    `doc/whisper_rager` holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:

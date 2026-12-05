@@ -13,7 +13,7 @@ sys.path.insert(0, "/home/frygge/projects/AIOS/private/petekit/src/peteos/peteos
 
 from petekit.text.smart_buffer_manager import SmartBufferManager
 
-DOC_BUFFER = "doc:buffer_hooks"
+DOC_BUFFER = "doc/buffer_hooks"
 
 
 @pytest.fixture

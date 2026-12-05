@@ -17,7 +17,7 @@ from ..stream_router import RoutingConditionError, CONDITION_FN
 
 
 _CONDITION_LIST_BUFFER = "system:status:regex_condition"
-_REGEX_DOC_BUFFER = "doc:regex_conditions"
+_REGEX_DOC_BUFFER = "doc/regex_conditions"
 _REGEX_PATTERN_BUFFER = "system:config:regex_condition"
 _CONDITION_BUFFER_PATTERN = r"^system:config:regex_condition:[^[]+$"
 _REGEX_CONDITION_SUFFIX = "[regex_condition]"

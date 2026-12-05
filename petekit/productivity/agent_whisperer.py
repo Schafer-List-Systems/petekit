@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Coroutine
 from typing import TYPE_CHECKING
 from typing import Any
@@ -34,7 +35,12 @@ _WHISPERER_MAX_INJECT_CHARS = 1000
 
 
 _WHISPERER_SCOPE = "whisperer"
-_WHISPERER_DOC_BUFFER = "doc:whisperer"
+_WHISPERER_DOC_BUFFER = "doc/whisperer"
+
+# Config buffer name pattern -- accepts both separator styles, captures the tag.
+# The tag is right-anchored before the config suffix, so it may contain both
+# ':' and '/' as internal separators.
+_WHISPERER_CONFIG_PATTERN = rf"^{_WHISPERER_SCOPE}[/:](?P<tag>.+)[/:]config$"
 
 _WHISPERER_DOC = f"""\
 ## Whisperer
@@ -50,16 +56,22 @@ the message before it enters the chat history.
 Create a config buffer for each tag you want to activate:
 
 ```
-{_WHISPERER_SCOPE}:<tag>:config
+{_WHISPERER_SCOPE}/<tag>/config
 ```
 
 Example tags: `memory`, `docs`, `context`. A config buffer activates that
 tag; dropping the buffer deactivates it. Use as many tags as you need.
 
+Tags may contain slashes for grouping: `whisperer/project/alpha/config`
+activates the tag `project/alpha`. Colons are accepted as an alternative
+separator for backwards compatibility -- `whisperer:memory:config`
+registers the same tag as `whisperer/memory/config`. A tag can only be
+registered once, whichever form is used.
+
 **Wildcard** -- use `*` to fire on every message unconditionally, regardless of tags:
 
 ```
-whisperer:*:config
+whisperer/*/config
 ```
 
 This is useful for system-wide context that should always be present.
@@ -74,7 +86,7 @@ This is useful for system-wide context that should always be present.
   }},
   "fire_on_empty_input": false,
   "max_chars": 1000,
-  "action": "<rag:memory:result:recent>",
+  "action": "<rag/memory/result/recent>",
   "action_config": {{}}
 }}
 ```
@@ -101,7 +113,7 @@ Three ways to define what Whisperer does when it fires:
 <buffer_name
 ```
 
-Example: `<rag:memory:result:recent` injects the content of that
+Example: `<rag/memory/result/recent` injects the content of that
 buffer. The buffer is read fresh at every message.
 
 **Built-in action** -- use a pre-defined action that ships with Whisperer:
@@ -123,7 +135,7 @@ directly into the message.
 
 ### Enable or Disable a Whisperer at Runtime
 
-Create `{_WHISPERER_SCOPE}:<tag>:config` to enable. Drop the buffer to disable.
+Create `{_WHISPERER_SCOPE}/<tag>/config` to enable. Drop the buffer to disable.
 There is no run-time imperative API -- use the buffer tools to manage it.
 
 ### What Whisperer Changes
@@ -179,10 +191,15 @@ def _get_config_for_tag(
     Returns the parsed JSON dict on success.
     Returns an error string on any failure.
     """
-    # Locate the config buffer for this tag.
-    config_buffer = agent_whisperer.get_buffer(f"{_WHISPERER_SCOPE}:{tag_name}:config")
-    if config_buffer is None:
+    # Look up the exact config buffer name that registered this tag.
+    config_buffer_name = agent_whisperer._whisperers.get(tag_name)
+    if config_buffer_name is None:
         return f"config buffer for tag '{tag_name}' not found"
+
+    # Locate the config buffer under its registered name.
+    config_buffer = agent_whisperer.get_buffer(config_buffer_name)
+    if config_buffer is None:
+        return f"config buffer '{config_buffer_name}' not found"
 
     # Delegate the read and parse to the buffer-level helper.
     return _get_config_from_buffer(config_buffer)
@@ -191,19 +208,17 @@ def _get_config_for_tag(
 def _get_tag_from_config_buffer_name(config_buffer_name: str) -> str | None:
     """Extract the tag name from a config buffer name.
 
-    Example: whisperer:memory:config -> memory
+    Both separator styles are accepted and the tag may contain slashes for
+    grouping: whisperer:memory:config -> memory,
+    whisperer/project/alpha/config -> project/alpha
     Returns None if the buffer name is malformed.
     """
-    # The prefix identifies the scope; the suffix marks the config slot.
-    prefix = f"{_WHISPERER_SCOPE}:"
-    suffix = ":config"
-
-    # Reject names that do not start with the scope prefix or end with the config suffix.
-    if not config_buffer_name.startswith(prefix) or not config_buffer_name.endswith(suffix):
+    # The master pattern anchors the scope at the start and the config
+    # suffix at the end; the tag is everything in between, verbatim.
+    match = re.match(_WHISPERER_CONFIG_PATTERN, config_buffer_name)
+    if match is None:
         return None
-
-    # Remove the prefix and suffix to isolate the tag.
-    return config_buffer_name.removeprefix(prefix).removesuffix(suffix)
+    return match.group("tag")
 
 
 def _augment_message(
@@ -532,6 +547,21 @@ async def _before_update_config(
     if max_chars is not None and not isinstance(max_chars, int):
         return f"max_chars must be an int, got {type(max_chars).__name__}"
 
+    # Extract the tag from the buffer name; the hook pattern already filtered
+    # the shape, so a None here means the pattern and parser drifted apart.
+    tag = _get_tag_from_config_buffer_name(new_buffer.name)
+    if tag is None:
+        return f"config buffer name '{new_buffer.name}' is malformed"
+
+    # Reject a second config buffer for a tag that is already active through a
+    # differently-named buffer -- two configs for one tag would be ambiguous.
+    registered_name = agent_whisperer._whisperers.get(tag)
+    if registered_name is not None and registered_name != new_buffer.name:
+        return (
+            f"tag '{tag}' is already registered via '{registered_name}' -- "
+            f"drop that buffer before registering another config for the same tag"
+        )
+
     # Try to resolve the WhispererHook to catch action-level errors early.
     hook_check = _get_whisperer_hook(agent_whisperer, config)
     if isinstance(hook_check, str):
@@ -556,8 +586,9 @@ async def _after_update_config(
     if tag is None:
         return
 
-    # Register the tag so it fires on matching messages.
-    agent_whisperer._whisperers.add(tag)
+    # Register the tag so it fires on matching messages; the exact config
+    # buffer name is kept so lookups work in either separator style.
+    agent_whisperer._whisperers[tag] = new_buffer.name
 
 
 async def _after_drop_config(
@@ -571,8 +602,18 @@ async def _after_drop_config(
     if tag is None:
         return
 
-    # Remove the whisperer for this tag from the agent, if it exists.
-    agent_whisperer._whisperers.discard(tag)
+    # Remove the whisperer for this tag -- only when the dropped buffer is the
+    # one registered for it; a mismatch means the registry is inconsistent.
+    registered_name = agent_whisperer._whisperers.get(tag)
+    if registered_name is None:
+        return
+    if registered_name != buffer.name:
+        _logger.error(
+            f"[_after_drop_config] tag '{tag}' is registered via '{registered_name}', "
+            f"not the dropped '{buffer.name}'"
+        )
+        return
+    del agent_whisperer._whisperers[tag]
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -582,14 +623,15 @@ async def _after_drop_config(
 
 class AgentWhisperer(FunctionManager, AgenticObject):
     """I can configure automatic message augmentation for incoming messages to enrich them with relevant context.
-    `doc:whisperer` holds details.
+    `doc/whisperer` holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
 
-        # Holds every Whisperer by tag name, keyed from the config buffer names.
-        self._whisperers: set[str] = set()
+        # Holds every active whisperer: tag name to the exact config buffer
+        # name that registered it -- either separator style is stored verbatim.
+        self._whisperers: dict[str, str] = {}
 
         # Holds built-in actions registered by subclasses, keyed by name.
         self._built_in_actions: dict[str, WhispererHintHook] = {}
@@ -607,7 +649,7 @@ class AgentWhisperer(FunctionManager, AgenticObject):
         self.register_buffer_pattern_hook(
             HookPoint.BEFORE_CREATE_BUFFER,
             "agent_whisperer",
-            f"{_WHISPERER_SCOPE}:.+:config",
+            _WHISPERER_CONFIG_PATTERN,
             lambda bm, buf, args: _before_update_config(bm, None, buf, args),
             apply_to_existing=True,
         )
@@ -617,7 +659,7 @@ class AgentWhisperer(FunctionManager, AgenticObject):
         self.register_buffer_pattern_hook(
             HookPoint.BEFORE_UPDATE_BUFFER,
             "agent_whisperer",
-            f"{_WHISPERER_SCOPE}:.+:config",
+            _WHISPERER_CONFIG_PATTERN,
             _before_update_config,
             apply_to_existing=True,
         )
@@ -627,7 +669,7 @@ class AgentWhisperer(FunctionManager, AgenticObject):
         self.register_buffer_pattern_hook(
             HookPoint.AFTER_CREATE_BUFFER,
             "agent_whisperer",
-            f"{_WHISPERER_SCOPE}:.+:config",
+            _WHISPERER_CONFIG_PATTERN,
             lambda bm, buf, args: _after_update_config(bm, None, buf, args),
             apply_to_existing=True,
         )
@@ -637,7 +679,7 @@ class AgentWhisperer(FunctionManager, AgenticObject):
         self.register_buffer_pattern_hook(
             HookPoint.AFTER_UPDATE_BUFFER,
             "agent_whisperer",
-            f"{_WHISPERER_SCOPE}:.+:config",
+            _WHISPERER_CONFIG_PATTERN,
             _after_update_config,
             apply_to_existing=True,
         )
@@ -647,7 +689,7 @@ class AgentWhisperer(FunctionManager, AgenticObject):
         self.register_buffer_pattern_hook(
             HookPoint.AFTER_DROP_BUFFER,
             "agent_whisperer",
-            f"{_WHISPERER_SCOPE}:.+:config",
+            _WHISPERER_CONFIG_PATTERN,
             _after_drop_config,
             apply_to_existing=True,
         )

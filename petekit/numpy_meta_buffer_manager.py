@@ -31,7 +31,7 @@ _logger = get_logger(__name__)
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-_NUMPY_META_DOC_BUFFER = "doc:numpy_meta_buffers"
+_NUMPY_META_DOC_BUFFER = "doc/numpy_meta_buffers"
 
 _NUMPY_META_DOC = """\
 ## NumPy Meta Buffers

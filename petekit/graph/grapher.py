@@ -25,7 +25,7 @@ from petekit.log.logohr import Logohr
 _GRAPHER_NODE_SUFFIX = "[node]"
 _GRAPHER_NODE_BUFFER_PATTERN = rf"^.+\[{_GRAPHER_NODE_SUFFIX[1:-1]}\]$"
 
-_GRAPHER_DOC_BUFFER = "doc:graph"
+_GRAPHER_DOC_BUFFER = "doc/graph"
 
 _GRAPHER_DOC = f"""\
 ## Grapher
@@ -79,7 +79,7 @@ both sides (outgoing to successors and incoming from predecessors).
 
 Grapher logs diagnostics to the log channel `log/grapher` -- errors, warnings,
 and lifecycle events. The channel's behavior (severity threshold, agent
-alerts, terminal mirror) is configured on `log/grapher[log]`; see `doc:logohr`.
+alerts, terminal mirror) is configured on `log/grapher[log]`; see `doc/logohr`.
 """
 
 

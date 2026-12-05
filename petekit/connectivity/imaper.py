@@ -21,7 +21,7 @@ from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint
 _logger = logging.getLogger("imaper")
 
 _IMAPER_SCOPE = "email:"
-_IMAPER_DOC_BUFFER = "doc:imap"
+_IMAPER_DOC_BUFFER = "doc/imap"
 _IMAPER_CONFIG_BUFFER = _IMAPER_SCOPE + "config"
 _IMAPER_STATUS_BUFFER = _IMAPER_SCOPE + "status"
 _IMAPER_TREE_BUFFER = _IMAPER_SCOPE + "tree"
@@ -1033,7 +1033,7 @@ async def _after_update_uid(
 
 class IMAPer(BufferManager, AgenticObject):
     """I can read emails from an IMAP mailbox and manage their flags.
-    `doc:imap` holds details."""
+    `doc/imap` holds details."""
 
     _imap_connection: imapclient.IMAPClient | None = None
 

@@ -33,21 +33,21 @@ class TestConstruction:
     def test_sandbox_reflection_buffer_seeded(self):
         sr = SelfReflector()
 
-        buf = sr.get_buffer("doc:reflect:sandbox")
+        buf = sr.get_buffer("doc/reflect/sandbox")
         assert buf is not None
         assert buf.get_text().strip() != ""
 
     def test_no_dynamic_buffer_without_define_functions(self):
         sr = SelfReflector()
 
-        assert sr.get_buffer("doc:reflect:dynamic") is None
+        assert sr.get_buffer("doc/reflect/dynamic") is None
         assert sr._self_reflection_catalog.dynamic_functions is False
 
     def test_dynamic_buffer_seeded_when_define_functions_enabled(self):
         sr = DynamicSelfReflector()
 
         assert sr._self_reflection_catalog.dynamic_functions is True
-        buf = sr.get_buffer("doc:reflect:dynamic")
+        buf = sr.get_buffer("doc/reflect/dynamic")
         assert buf is not None
         assert buf.get_text().strip() == "[]"
 
@@ -64,7 +64,7 @@ class TestToolExecutedCallback:
         await sr._self_reflection_on_tool_executed(None, _tool_call("define_function"), None, True)
 
         assert [m["name"] for m in sr._self_reflection_catalog.runtime] == ["dyn_fn"]
-        assert "dyn_fn" in sr.get_buffer("doc:reflect:dynamic").get_text()
+        assert "dyn_fn" in sr.get_buffer("doc/reflect/dynamic").get_text()
 
     async def test_define_function_ignores_hardcoded_methods(self, monkeypatch):
         sr = DynamicSelfReflector()
@@ -92,7 +92,7 @@ class TestToolExecutedCallback:
         await sr._self_reflection_on_tool_executed(None, _tool_call("remove_function", arguments), None, True)
 
         assert sr._self_reflection_catalog.runtime == []
-        assert sr.get_buffer("doc:reflect:dynamic").get_text().strip() == "[]"
+        assert sr.get_buffer("doc/reflect/dynamic").get_text().strip() == "[]"
 
     async def test_other_tools_are_noop(self, monkeypatch):
         sr = DynamicSelfReflector()

@@ -15,7 +15,7 @@ import petekit.connectivity.dashboarder as dashboarder_module
 from petekit.connectivity.dashboarder import Dashboard, Dashboarder, _seed_dashboard_cards, _ws_message_handler
 from petekit.connectivity.web_server import create_server, get_server, unregister_server
 
-CARD_TEMPLATE = "doc:dashboarder:card.html"
+CARD_TEMPLATE = "doc/dashboarder.card.html"
 
 
 @pytest.fixture
@@ -32,9 +32,9 @@ async def origin(dashboarder):
 
 class TestConstruction:
     def test_doc_buffers_seeded(self, dashboarder):
-        assert dashboarder.get_buffer("doc:dashboarder") is not None
-        assert dashboarder.get_buffer("doc:dashboarder:main.html") is not None
-        assert dashboarder.get_buffer("doc:dashboarder:card.html") is not None
+        assert dashboarder.get_buffer("doc/dashboarder") is not None
+        assert dashboarder.get_buffer("doc/dashboarder.main.html") is not None
+        assert dashboarder.get_buffer("doc/dashboarder.card.html") is not None
 
     def test_no_dashboards_initially(self, dashboarder):
         assert dashboarder._dashboards == {}
@@ -453,5 +453,5 @@ class TestDashboardServersBuffer:
         assert all(entry["name"] != "srv-list-test" for entry in servers)
 
     async def test_doc_names_the_listing_buffer(self, dashboarder):
-        doc = dashboarder.get_buffer("doc:dashboarder").get_text()
+        doc = dashboarder.get_buffer("doc/dashboarder").get_text()
         assert "sys/dashboard_servers.json" in doc

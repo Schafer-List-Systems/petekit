@@ -284,7 +284,7 @@ class TestOptionBufferInvariants:
         assert obm.get_buffer("origin[notes]") is not None
 
     async def test_doc_buffer_seeded(self, obm):
-        assert obm.get_buffer("doc:option_buffers") is not None
+        assert obm.get_buffer("doc/option_buffers") is not None
 
     async def test_cascade_drop_on_origin_drop(self, obm):
         await obm.create_buffer("origin", text="data")

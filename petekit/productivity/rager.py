@@ -21,83 +21,11 @@ _logger = logging.getLogger("rager")
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
-# TODO                                                                                                                 #
-# -------------------------------------------------------------------------------------------------------------------- #
-
-# Index Status
-# The status buffer holds runtime information about the index:
-# 
-# rag:<index_name>:status
-# {
-#   "buffers": 0,
-#   "chunks": 0,
-#   "characters": 0,
-#   "tokens": 0,
-#   "view_queries": 0,
-#   "last_update": 1234567890.0,
-#   "avg_query_time": 0.05,
-#   "queries_per_second": 0.0,
-#   "is_populated": false
-# }
-# buffers -- number of source buffers currently indexed
-# chunks -- total number of chunks across all buffers
-# characters -- total character count of indexed content
-# tokens -- approximate token count of indexed content
-# view_queries -- number of view query buffers registered on this index
-# last_update -- Unix timestamp of the last index update
-# avg_query_time -- average time in seconds to compute query results
-# queries_per_second -- average query frequency on this index
-# is_populated -- boolean: true if the index has at least one buffer indexed
-# Using Index Status for Debugging:
-# 
-# If buffers = 0, your buffer_pattern likely doesn't match any buffers
-# If last_update is very old, the index hasn't refreshed
-# If avg_query_time is high with eager view, you may want to consider snapshot mode
-# Query Status
-# The status buffer holds runtime information about the query:
-# 
-# rag:<index_name>:status
-# {
-#   "last_query_time": 1234567890.0,
-#   "queries_executed": 12,
-#   "avg_query_time": 0.1,
-#   "query_mode": "snapshot",
-#   "query_timing": "lazy",
-#   "is_active": true
-# }
-# last_query_time -- Unix timestamp of the last query execution (null if never queried)
-# queries_executed -- total number of queries executed
-# avg_query_time -- average time in seconds to compute results
-# query_mode -- the mode used (snapshot or view)
-# query_timing -- the timing used (eager or lazy)
-# is_active -- true if the query is currently being evaluated (view mode), false if frozen (snapshot mode)
-# Using Query Status for Debugging:
-# 
-# If last_query_time is null, the query hasn't been executed (lazy mode waiting for first read)
-# If queries_per_second is unexpectedly high with eager view, you may be paying unnecessary overhead
-# If is_active = false but you expected updates, check your query mode is view, not snapshot
-# Practical Examples
-# Example 1: Query returns zero results
-# 
-# Check index status: buffers = 0 → your pattern is wrong
-# Check index status: buffers > 0 → your search term may be too specific
-# Example 2: Query taking too long
-# 
-# Check query status: avg_query_time = 5.0 seconds
-# Consider switching to lazy snapshot if you don't need immediate results
-# Check index status: if buffers = 10000+, consider narrowing your buffer_pattern
-# Example 3: Eager view with high overhead
-# 
-# Check index status: queries_per_second = 100
-# With eager view, every source change triggers recomputation
-# Consider snapshot mode if updates aren't needed in real-time
-
-# -------------------------------------------------------------------------------------------------------------------- #
 # Constants                                                                                                          #
 # -------------------------------------------------------------------------------------------------------------------- #
 
 _RAGER_SCOPE = r"(?:rag|.+[:/]rag)"
-_RAGER_DOC_BUFFER = "doc:rager"
+_RAGER_DOC_BUFFER = "doc/rager"
 
 # Side-index files: map FAISS integer IDs to domain string labels and back.
 _RAGER_IDS_TO_LABELS_FILE = "ids_to_labels.json"
@@ -111,10 +39,26 @@ _RAGER_DEFAULT_TIMING = "eager"
 _RAGER_DEFAULT_THRESHOLD = float("inf")
 _RAGER_EMBED_TIMEOUT = 15
 
-# Buffer name patterns — match all buffers belonging to any index under the rag: scope.
-_RAGER_CONFIG_PATTERN = rf"^{_RAGER_SCOPE}:.+:config$"
-_RAGER_QUERY_PATTERN = rf"^{_RAGER_SCOPE}:.+:query:.+$"
-_RAGER_RESULT_PATTERN = rf"^{_RAGER_SCOPE}:.+:result:.+$"
+# One index path segment: no separators inside, and reserved words plus dot
+# segments are blocked so every rager buffer name parses unambiguously.
+_RAGER_SEGMENT = r"(?!(?:config|status|query|result|\.\.?)[/:])[^:/]+"
+
+# Hook patterns -- match all buffers belonging to any index under the rag scope,
+# in either separator style: rag:docs:config, rag/projects/alpha/config, ...
+_RAGER_CONFIG_PATTERN = rf"^{_RAGER_SCOPE}[/:](?:{_RAGER_SEGMENT}[/:])+config$"
+_RAGER_QUERY_PATTERN = rf"^{_RAGER_SCOPE}[/:](?:{_RAGER_SEGMENT}[/:])+query[/:][^:/]+$"
+_RAGER_RESULT_PATTERN = rf"^{_RAGER_SCOPE}[/:](?:{_RAGER_SEGMENT}[/:])+result[/:][^:/]+$"
+
+# Master name parser -- accepts exactly the union of the three hook patterns
+# plus status buffers. The index group keeps its trailing separator; the scope
+# ends at the first 'rag' segment for plain scopes and at the longest
+# '[:/]rag' suffix otherwise.
+_RAGER_NAME_RE = re.compile(
+    rf"^(?P<scope>{_RAGER_SCOPE})"
+    rf"(?P<sep>[/:])"
+    rf"(?P<index>(?:{_RAGER_SEGMENT}[/:])+)"
+    rf"(?P<kind>config|status|(?P<qkind>query|result)(?P<qsep>[/:])(?P<sub>[^:/]+))$"
+)
 
 _RAGER_DOC = f"""\
 ## RAGer
@@ -133,6 +77,35 @@ configuration buffer is:
 ```
 {_RAGER_SCOPE}:<index_name>:config
 ```
+
+#### Buffer Names
+
+Colons and slashes are interchangeable separators, so every template below
+reads equally as `{_RAGER_SCOPE}:<index>:config` or
+`{_RAGER_SCOPE}/<index>/config`. The index name may contain slashes to
+group indices into subdirectories -- project-specific indices that cannot
+conflict with others:
+
+```
+{_RAGER_SCOPE}/projects/alpha/config   -- index "projects/alpha"
+```
+
+The status, query, and result buffers are siblings of the config buffer and
+reuse its separator style: `{_RAGER_SCOPE}/projects/alpha/config` has its
+status in `{_RAGER_SCOPE}/projects/alpha/status`, its queries in
+`{_RAGER_SCOPE}/projects/alpha/query:<name>`, and its results in
+`{_RAGER_SCOPE}/projects/alpha/result:<name>`.
+
+Three rules keep every name unambiguous:
+
+- Index names use `/` for subdirectories and never contain `:`.
+- Index names may not use `config`, `status`, `query`, or `result` as
+  (sub)directory names.
+- Query and result names contain no separators at all.
+
+On disk, each index persists under its own directory inside the RAGer
+persistence directory, so `projects/alpha` lives in
+`<instance>/rager/projects/alpha/`.
 
 ```json
 {{
@@ -294,7 +267,7 @@ index current without any background polling.
 
 Rager logs diagnostics to the log channel `log/rager` -- errors, warnings,
 and lifecycle events. The channel's behavior (severity threshold, agent
-alerts, terminal mirror) is configured on `log/rager[log]`; see `doc:logohr`.
+alerts, terminal mirror) is configured on `log/rager[log]`; see `doc/logohr`.
 """
 
 
@@ -369,50 +342,113 @@ def _get_index_config(
         return None
 
 
-def _query_buffer_name_from_result(result_buffer_name: str) -> str:
+def _query_buffer_name_from_result(result_buffer_name: str) -> str | None:
     """Derive the query buffer name from a result buffer name.
 
     Example: rag:docs:result:topic -> rag:docs:query:topic
+    Returns None if the buffer name is malformed.
     """
-    return result_buffer_name.replace(":result:", ":query:")
+    # Parse the name with the master regex; only result names work.
+    match = _RAGER_NAME_RE.match(result_buffer_name)
+    if match is None or match.group("qkind") != "result":
+        _logger.error(f"[RAGer] result buffer name '{result_buffer_name}' is malformed")
+        return None
+
+    # Swap the kind word and keep every separator as-is.
+    return result_buffer_name[: match.start("qkind")] + "query" + result_buffer_name[match.start("sub") - 1 :]
 
 
 def _index_name_from_query(query_buffer_name: str) -> str | None:
-    """Extract the index name from a query buffer name.
+    """Extract the logical index name from a query or result buffer name.
 
-    Example: rag:docs:query:topic -> docs
+    Example: rag:docs:query:topic -> docs, rag/a/query/topic -> a
     Returns None if the buffer name is malformed.
     """
-    parts = query_buffer_name.rsplit(":", 3)
-    if len(parts) < 4:
+    # Parse the name with the master regex; only query and result names work.
+    match = _RAGER_NAME_RE.match(query_buffer_name)
+    if match is None or match.group("qkind") is None:
         _logger.error(f"[RAGer] query buffer name '{query_buffer_name}' is malformed")
         return None
-    return parts[1]
+
+    # Normalize the index path to slashes; segments never contain separators.
+    return match.group("index")[:-1].replace(":", "/")
 
 
 def _index_name_from_config(config_buffer_name: str) -> str | None:
-    """Extract the index name from a config buffer name.
+    """Extract the logical index name from a config buffer name.
 
-    Example: rag:docs:config -> docs
+    Example: rag:docs:config -> docs, rag/projects/alpha/config -> projects/alpha
     Returns None if the buffer name is malformed.
     """
-    # Split from the right with at most 2 splits so the index name is always
-    # the second-to-last segment regardless of any prefix on the buffer name.
-    parts = config_buffer_name.rsplit(":", 2)
-    if len(parts) < 3:
+    # Parse the name with the master regex; only config names carry an index.
+    match = _RAGER_NAME_RE.match(config_buffer_name)
+    if match is None or match.group("kind") != "config":
         _logger.error(f"[RAGer] config buffer name '{config_buffer_name}' is malformed")
         return None
 
-    # The index name is the second-to-last segment, e.g. "docs" from "rag:docs:config".
-    return parts[1]
+    # Normalize the index path to slashes; segments never contain separators.
+    return match.group("index")[:-1].replace(":", "/")
 
 
-def _result_buffer_name_from_query(query_buffer_name: str) -> str:
+def _index_prefix(config_buffer_name: str) -> str | None:
+    """Return the name prefix shared by all buffers of the index owning config_buffer_name.
+
+    The prefix ends with the config name's own separator, e.g. 'rag:docs:' or
+    'rag/projects/alpha/' -- sibling names and namespace guards build from it.
+    Returns None if the name is not a rager config buffer name.
+    """
+    match = _RAGER_NAME_RE.match(config_buffer_name)
+    if match is None or match.group("kind") != "config":
+        return None
+    return config_buffer_name[: match.start("kind")]
+
+
+def _sibling_buffer_name(config_buffer_name: str, kind: str, sub: str | None = None) -> str | None:
+    """Build a sibling buffer name from the config buffer's own name.
+
+    Preserves the config name's separator style: 'rag:docs:config' yields
+    'rag:docs:status' and 'rag:docs:query:topic', while 'rag/a/config' yields
+    'rag/a/status' and 'rag/a/query/topic'.
+    Returns None if the name is not a rager config buffer name.
+    """
+    prefix = _index_prefix(config_buffer_name)
+    if prefix is None:
+        return None
+    if sub is None:
+        return prefix + kind
+    return f"{prefix}{kind}{prefix[-1]}{sub}"
+
+
+def _own_namespace_prefix(rag_index: RAGIndex) -> str | None:
+    """Return the buffer-name prefix of the index's own namespace, for loop guards.
+
+    Everything under this prefix belongs to the index itself: its config,
+    status, and all query and result buffers.
+    Returns None and logs an error if the index has no usable config buffer name.
+    """
+    # The config buffer name is injected into the config at index creation.
+    config_buffer_name = rag_index.config.get("config_buffer_name", "")
+    prefix = _index_prefix(config_buffer_name) if config_buffer_name else None
+    if prefix is None:
+        _logger.error(f"[_own_namespace_prefix] index '{rag_index.name}' has no 'config_buffer_name' in config")
+        return None
+    return prefix
+
+
+def _result_buffer_name_from_query(query_buffer_name: str) -> str | None:
     """Derive the result buffer name from a query buffer name.
 
     Example: rag:docs:query:topic -> rag:docs:result:topic
+    Returns None if the buffer name is malformed.
     """
-    return query_buffer_name.replace(":query:", ":result:")
+    # Parse the name with the master regex; only query names work.
+    match = _RAGER_NAME_RE.match(query_buffer_name)
+    if match is None or match.group("qkind") != "query":
+        _logger.error(f"[RAGer] query buffer name '{query_buffer_name}' is malformed")
+        return None
+
+    # Swap the kind word and keep every separator as-is.
+    return query_buffer_name[: match.start("qkind")] + "result" + query_buffer_name[match.start("sub") - 1 :]
 
 
 def _get_query_dict(
@@ -554,6 +590,8 @@ def _read_results_for_query(
     """
     # Derive the result buffer name from the query buffer name.
     result_buffer_name = _result_buffer_name_from_query(query_buffer_name)
+    if result_buffer_name is None:
+        return None
 
     # Locate and read the result buffer.
     result_buffer = rager.get_buffer(result_buffer_name)
@@ -582,6 +620,7 @@ def _read_results_for_query(
 def _load_index(
     index_file: Path,
     index_path: Path,
+    index_name: str,
     config: dict[str, Any] | None = None,
 ) -> RAGIndex | str:
     """Load a persisted index and its on-disk configuration.
@@ -668,7 +707,7 @@ def _load_index(
             )
 
     return RAGIndex(
-        name=index_path.name,
+        name=index_name,
         config=on_disk_config,
         index=index,
         ids_to_labels=ids_to_labels,
@@ -782,7 +821,7 @@ def _create_or_load_index(
     # If the index file already exists, load it from disk.
     if index_file.exists():
         # Delegate the load and config validation to the helper.
-        rag_index = _load_index(index_file, index_path, config)
+        rag_index = _load_index(index_file, index_path, index_name, config)
 
         # Propagate the error string if the helper failed.
         if isinstance(rag_index, str):
@@ -826,9 +865,14 @@ def _destroy_index(rager: RAGer, rag_index: RAGIndex) -> dict[str, Any]:
     if ids_to_vectors_file.exists():
         ids_to_vectors_file.unlink()
 
-    # Remove the now-empty index directory.
-    if index_path.is_dir() and not any(index_path.iterdir()):
-        index_path.rmdir()
+    # Remove the now-empty index directory, including empty parent directories
+    # that only existed to hold this nested index (e.g. rager/projects/ for
+    # an index named projects/alpha).
+    rager_dir = _get_persistence_dir(rager)
+    dir_to_remove = index_path
+    while dir_to_remove != rager_dir and dir_to_remove.is_dir() and not any(dir_to_remove.iterdir()):
+        dir_to_remove.rmdir()
+        dir_to_remove = dir_to_remove.parent
 
     return {"ok": True}
 
@@ -1046,7 +1090,12 @@ async def _write_index_status(rager: RAGer, rag_index: RAGIndex) -> None:
     }
 
     # Overwrite the status buffer -- it holds the current snapshot, not a history.
-    status_buffer = f"rag:{rag_index.name}:status"
+    # The status is a sibling of the config buffer, in the config's separator style.
+    config_buffer_name = rag_index.config.get("config_buffer_name", "")
+    status_buffer = _sibling_buffer_name(config_buffer_name, "status")
+    if status_buffer is None:
+        _logger.error(f"[_write_index_status] index '{rag_index.name}' has no usable config buffer name")
+        return
     create_result = await rager.create_buffer(
         status_buffer,
         text=json.dumps(status, indent=2),
@@ -1224,7 +1273,9 @@ def _upsert_buffer(
     # Guard: an index never indexes its own config, query, result, or status
     # buffers -- writing the status would otherwise upsert the status into the
     # index and loop.
-    own_prefix = f"rag:{rag_index.name}:"
+    own_prefix = _own_namespace_prefix(rag_index)
+    if own_prefix is None:
+        return f"index '{rag_index.name}' has no 'config_buffer_name' in config"
     if buffer_name.startswith(own_prefix):
         return {"ok": True, "skipped": True}
 
@@ -1264,7 +1315,9 @@ def _remove_buffer(
     Returns an error string on failure.
     """
     # Guard: an index never indexes its own buffers -- nothing to remove.
-    own_prefix = f"rag:{rag_index.name}:"
+    own_prefix = _own_namespace_prefix(rag_index)
+    if own_prefix is None:
+        return f"index '{rag_index.name}' has no 'config_buffer_name' in config"
     if buffer_name.startswith(own_prefix):
         return {"ok": True, "skipped": True}
 
@@ -1631,11 +1684,16 @@ async def _after_drop_config(
     # Destroy the index files and side-indexes, then remove from live memory.
     _destroy_index(rager, rag_index)
 
-    # Drop the status buffer -- the index it reported on is gone.
-    status_result = await rager.drop_buffer(f"rag:{index_name}:status")
+    # Drop the status buffer -- the index it reported on is gone. The status is
+    # a sibling of the config buffer, in the config's own separator style.
+    status_buffer = _sibling_buffer_name(buffer.name, "status")
+    if status_buffer is None:
+        _logger.error(f"[RAGer] config buffer '{config_buffer_name}' has a malformed name")
+        return None
+    status_result = await rager.drop_buffer(status_buffer)
     if not status_result.get("ok"):
         _logger.warning(
-            f"[RAGer] failed to drop status buffer 'rag:{index_name}:status': "
+            f"[RAGer] failed to drop status buffer '{status_buffer}': "
             f"{status_result.get('error', 'unknown')}"
         )
 
@@ -1717,6 +1775,9 @@ async def _after_update_query(
     # The updated buffer is the query buffer; derive the result buffer name from it.
     query_buffer_name = new_buffer.name
     result_buffer_name = _result_buffer_name_from_query(query_buffer_name)
+    if result_buffer_name is None:
+        await rager.log("rager", "error", f"the query buffer '{query_buffer_name}' has a malformed name")
+        return
 
     # Load the query dictionary from the query buffer and config.
     query_dict = _get_query_dict(rager, query_buffer_name)
@@ -1726,7 +1787,7 @@ async def _after_update_query(
 
     # Get the RAGIndex object from the RAGer.
     index_name = _index_name_from_query(query_buffer_name)
-    rag_index = rager._rag_indexes.get(index_name)
+    rag_index = rager._rag_indexes.get(index_name) if index_name is not None else None
     if not rag_index:
         await rager.log("rager", "error", f"the RAGIndex '{index_name}' is not active")
         return
@@ -1795,6 +1856,9 @@ async def _after_drop_query(
     # Derive the result buffer name from the dropped query buffer name.
     query_buffer_name = buffer.name
     result_buffer_name = _result_buffer_name_from_query(query_buffer_name)
+    if result_buffer_name is None:
+        _logger.error(f"[_after_drop_query] query buffer '{query_buffer_name}' has a malformed name")
+        return
 
     # Remove the query buffer from the eager view list of its index.
     index_name = _index_name_from_query(query_buffer_name)
@@ -1836,8 +1900,8 @@ def _make_after_update_buffer(
         # Guard: an index never indexes its own config, query, result, or status
         # buffers -- the status write would otherwise upsert the status into the
         # index and loop.
-        own_prefix = f"rag:{rag_index.name}:"
-        if new_buffer.name.startswith(own_prefix):
+        own_prefix = _own_namespace_prefix(rag_index)
+        if own_prefix is None or new_buffer.name.startswith(own_prefix):
             return
 
         # The new buffer is already in the buffer manager; upsert it into the index.
@@ -1902,6 +1966,9 @@ def _make_after_update_buffer(
 
             # Persist the updated results back into the result buffer.
             result_buffer_name = _result_buffer_name_from_query(query_buffer_name)
+            if result_buffer_name is None:
+                _logger.warning(f"[_after_update_buffer] query buffer '{query_buffer_name}' has a malformed name")
+                continue
             create_result = await rager.create_buffer(
                 result_buffer_name,
                 text=json.dumps(current_results, indent=2, ensure_ascii=False),
@@ -1934,8 +2001,8 @@ def _make_after_drop_buffer(
         Removes the dropped buffer from the RAGIndex captured by the factory.
         """
         # Guard: an index never indexes its own buffers -- nothing to remove.
-        own_prefix = f"rag:{rag_index.name}:"
-        if buffer.name.startswith(own_prefix):
+        own_prefix = _own_namespace_prefix(rag_index)
+        if own_prefix is None or buffer.name.startswith(own_prefix):
             return
 
         # Remove the buffer from the index using the buffer name as the label.
@@ -1978,6 +2045,9 @@ def _make_after_drop_buffer(
 
             # Derive the result buffer name from the query buffer name.
             result_buffer_name = _result_buffer_name_from_query(query_buffer_name)
+            if result_buffer_name is None:
+                _logger.error(f"[_after_drop_buffer] query buffer '{query_buffer_name}' has a malformed name")
+                return
 
             # Refresh the result buffer
             create_result = await rager.create_buffer(result_buffer_name, results_str, overwrite=True)
@@ -2005,6 +2075,9 @@ async def _before_read_result(
     # Derive the query buffer name from the result buffer name.
     result_buffer_name = buffer.name
     query_buffer_name = _query_buffer_name_from_result(result_buffer_name)
+    if query_buffer_name is None:
+        _logger.error(f"[_before_read_result] result buffer '{result_buffer_name}' has a malformed name")
+        return None
 
     # Load the query dictionary from the query buffer and config.
     query_dict = _get_query_dict(rager, query_buffer_name)
@@ -2072,7 +2145,7 @@ async def _before_read_result(
 
 class RAGer(Logohr, AgenticObject):
     """I can index buffers and search them via a RAG system.
-    `doc:rager` holds details.
+    `doc/rager` holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:

@@ -42,7 +42,7 @@ async def started(basher):
 
 class TestConstruction:
     def test_doc_and_status_buffers_seeded(self, basher):
-        assert basher.get_buffer("doc:bash") is not None
+        assert basher.get_buffer("doc/bash") is not None
         assert basher.get_buffer(STATUS_BUFFER) is not None
 
 

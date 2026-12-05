@@ -14,7 +14,7 @@ from petekit.function import FunctionManager
 from petekit.function.function_manager import CallableRef, ManagedCallable
 
 CALLABLES_LIST = "sys/callables.json"
-DOC_BUFFER = "doc:function_manager"
+DOC_BUFFER = "doc/function_manager"
 
 
 @pytest.fixture

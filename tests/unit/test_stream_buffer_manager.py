@@ -98,7 +98,7 @@ class TestStreamMarkers:
         assert not sbm.is_stream_buffer("plain")
 
     async def test_doc_buffer_seeded(self, sbm):
-        assert sbm.get_buffer("doc:stream_buffers") is not None
+        assert sbm.get_buffer("doc/stream_buffers") is not None
 
 
 class TestAppendOnly:

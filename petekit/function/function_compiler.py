@@ -21,7 +21,7 @@ from petekit.log.logohr import Logohr
 _CODE_BUFFER_PREFIX = "system:code:"
 _CODE_BUFFER_SUFFIX = "[python]"
 _CODE_BUFFER_OPTION_BUFFER_PATTERN = rf".+\[{_CODE_BUFFER_SUFFIX[1:-1]}\]$"
-_FUNCTION_COMPILER_DOC_BUFFER = "doc:function_compiler"
+_FUNCTION_COMPILER_DOC_BUFFER = "doc/function_compiler"
 _logger = logging.getLogger(__name__)
 
 
@@ -105,7 +105,7 @@ references block the drop until they are released.
 FunctionCompiler logs diagnostics to the log channel `log/function_compiler`
 -- errors, warnings, and compilation lifecycle events. The channel's
 behavior (severity threshold, agent alerts, terminal mirror) is configured
-on `log/function_compiler[log]`; see `doc:logohr`.
+on `log/function_compiler[log]`; see `doc/logohr`.
 """
 
 
@@ -1096,7 +1096,7 @@ async def _on_code_created(
 
 class FunctionCompiler(Logohr, OptionBufferManager, FunctionManager, AgenticObject):
     """I compile Python source-code strings into live callable functions.
-    "doc:function_compiler" holds details.
+    "doc/function_compiler" holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:

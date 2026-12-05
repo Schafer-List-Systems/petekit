@@ -19,7 +19,7 @@ _logger = logging.getLogger("changelog")
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-_CHANGELOG_DOC_BUFFER = "doc:changelog"
+_CHANGELOG_DOC_BUFFER = "doc/changelog"
 
 _CHANGELOG_DOC = """\
 ## ChangeLogger
@@ -303,7 +303,7 @@ async def _after_drop_changelog(
 class ChangeLogger(StreamBufferManager, OptionBufferManager, AgenticObject):
     """I append log entries to a target buffer whenever the origin buffer changes.
 
-    The "doc:changelog" buffer holds the details.
+    The "doc/changelog" buffer holds the details.
     """
 
     def __init__(self, **kwargs: Any) -> None:

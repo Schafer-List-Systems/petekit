@@ -33,7 +33,7 @@ _logger = logging.getLogger("stream_buffer_manager")
 
 _STREAM_SUFFIX = "stream"
 _STREAM_APPEND_ONLY_HOOK = "stream_buffer_manager.append_only"
-_STREAM_DOC_BUFFER = "doc:stream_buffers"
+_STREAM_DOC_BUFFER = "doc/stream_buffers"
 
 # Maximum number of lines a stream keeps when the option buffer does not
 # declare a window of its own.
@@ -360,7 +360,7 @@ def on_stream_option_dropped(
 
 class StreamBufferManager(OptionBufferManager, AgenticObject):
     """I can turn any buffer into a stream with time-based reading by creating a BUFFER[stream] option buffer.
-    The "doc:stream_buffers" holds details.
+    The "doc/stream_buffers" holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:

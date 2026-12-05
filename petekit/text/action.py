@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger("action")
 
-_ACTION_DOC_BUFFER = "doc:actions"
+_ACTION_DOC_BUFFER = "doc/actions"
 
 _ACTION_DOC = """\
 ## Actions
@@ -106,7 +106,7 @@ entry when the action fires outside a session.
 
 
 def ensure_action_doc(manager: "BufferManager") -> None:
-    """Seed the `doc:actions` buffer with the canonical actions documentation.
+    """Seed the `doc/actions` buffer with the canonical actions documentation.
 
     Called from the constructor of every class that dispatches through this
     module -- the first construction creates the buffer, later ones skip, so

@@ -21,7 +21,7 @@ def mgr():
 
 class TestConstruction:
     def test_doc_buffer_seeded(self, mgr):
-        assert mgr.get_buffer("doc:numpy_meta_buffers") is not None
+        assert mgr.get_buffer("doc/numpy_meta_buffers") is not None
 
 
 class TestStoreMirror:

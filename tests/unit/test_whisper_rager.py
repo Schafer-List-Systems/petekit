@@ -35,7 +35,7 @@ def _action(wr):
 
 class TestConstruction:
     def test_doc_buffer_seeded(self, wr):
-        assert wr.get_buffer("doc:whisper_rager") is not None
+        assert wr.get_buffer("doc/whisper_rager") is not None
 
     def test_query_rag_action_registered(self, wr):
         assert "query_rag" in wr._built_in_actions

@@ -19,7 +19,7 @@ sys.path.insert(0, "/home/frygge/projects/AIOS/private/petekit/src/peteos/peteos
 
 from petekit.connectivity.imaper import IMAPer
 
-DOC_BUFFER = "doc:imap"
+DOC_BUFFER = "doc/imap"
 STATUS_BUFFER = "email:status"
 CONFIG_BUFFER = "email:config"
 TREE_BUFFER = "email:tree"

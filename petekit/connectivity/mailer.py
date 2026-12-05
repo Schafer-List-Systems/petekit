@@ -23,7 +23,7 @@ _logger = logging.getLogger("mailer")
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-_MAILER_DOC_BUFFER = "doc:mailer"
+_MAILER_DOC_BUFFER = "doc/mailer"
 _MAILER_DRAFT_SCOPE = "email:box/OUTBOX"
 _MAILER_CONFIG_BUFFER = "email:config"
 
@@ -105,7 +105,7 @@ thoroughly! Sending an email can NOT be undone!
 
 Mailer logs diagnostics to the log channel `log/mailer` -- errors, warnings,
 and lifecycle events. The channel's behavior (severity threshold, agent
-alerts, terminal mirror) is configured on `log/mailer[log]`; see `doc:logohr`.
+alerts, terminal mirror) is configured on `log/mailer[log]`; see `doc/logohr`.
 """
 
 
@@ -783,7 +783,7 @@ async def _after_drop_attachment(
 
 class Mailer(Logohr, AgenticObject):
     """I can draft and send emails.
-    `doc:mailer` holds details.
+    `doc/mailer` holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:

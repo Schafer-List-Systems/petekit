@@ -28,7 +28,7 @@ _MAX_NOTIFICATION_INTERVAL = 600.0
 
 
 _NOTIFICATION_ERRORS_LOG_BUFFER = "system:log:notification_errors"
-_NOTIFICATION_MANAGER_DOC_BUFFER = "doc:notifications"
+_NOTIFICATION_MANAGER_DOC_BUFFER = "doc/notifications"
 _NOTIFICATION_MANAGER_DOC = f"""\
 ## Notification Manager
 
@@ -513,7 +513,7 @@ async def after_drop_notification_option(
 
 class NotificationManager(StreamBufferManager, AgenticObject):
     """I can enable notifications on stream buffers.
-    See "doc:notifications" for details.
+    See "doc/notifications" for details.
     """
 
     def __init__(self, **kwargs: Any) -> None:

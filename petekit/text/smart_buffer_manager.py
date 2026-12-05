@@ -29,7 +29,7 @@ from petekit.log.logohr import Logohr
 
 _logger = logging.getLogger("smart_buffer_manager")
 
-_SMART_BUFFER_DOC_BUFFER = "doc:buffer_hooks"
+_SMART_BUFFER_DOC_BUFFER = "doc/buffer_hooks"
 
 _BEFORE_UPDATE_SUFFIX = "before_update"
 _AFTER_UPDATE_SUFFIX = "after_update"
@@ -55,7 +55,7 @@ _SMART_BUFFER_DOC = f"""\
 ## Smart Buffer Manager
 
 The action's shape -- built-in actions, custom functions, and their
-creation-time verification -- is documented in `doc:actions`.
+creation-time verification -- is documented in `doc/actions`.
 
 You can register reactions on update or drop events that fire on buffers.
 Reactions execute before or after the event occurs.
@@ -213,7 +213,7 @@ To remove a reaction, remove its entry from the option buffer.
 SmartBufferManager logs diagnostics to the log channel
 `log/smart_buffer_manager` -- errors, warnings, and reaction lifecycle
 events. The channel's behavior (severity threshold, agent alerts, terminal
-mirror) is configured on `log/smart_buffer_manager[log]`; see `doc:logohr`.
+mirror) is configured on `log/smart_buffer_manager[log]`; see `doc/logohr`.
 """
 
 
@@ -597,7 +597,7 @@ async def after_create_option_buffer(
 
 class SmartBufferManager(FunctionCaller, Logohr, OptionBufferManager, FunctionManager, AgenticObject):
     """I can register hooks (functions) on before or after changes to buffers..
-    "doc:buffer_hooks" holds details."""
+    "doc/buffer_hooks" holds details."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)

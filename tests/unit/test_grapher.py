@@ -31,7 +31,7 @@ async def two_nodes(grapher):
 
 class TestConstruction:
     def test_doc_buffer_seeded(self, grapher):
-        assert grapher.get_buffer("doc:graph") is not None
+        assert grapher.get_buffer("doc/graph") is not None
 
 
 class TestNodeRegistration:

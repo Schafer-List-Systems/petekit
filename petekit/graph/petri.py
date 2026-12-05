@@ -39,7 +39,7 @@ from petekit.log.logohr import Logohr
 
 _PETRI_NODE_SUFFIX = "[petri]"
 _PETRI_NODE_BUFFER_PATTERN = rf"^(.+)\[{_PETRI_NODE_SUFFIX[1:-1]}\]$"
-_PETRI_DOC_BUFFER = "doc:petri"
+_PETRI_DOC_BUFFER = "doc/petri"
 
 _PETRI_DOC = f"""\
 ## PetriNetor
@@ -48,7 +48,7 @@ The Petri net layer sits on top of the Grapher graph as an option buffer.
 It does NOT manage the graph structure -- that is the Grapher's job.
 Instead, the Petri net layer adds token semantics to nodes that already exist in the graph.
 The action's shape -- built-in actions, custom functions, and their
-creation-time verification -- is documented in `doc:actions`.
+creation-time verification -- is documented in `doc/actions`.
 
 ### Buffer Naming
 
@@ -144,7 +144,7 @@ New places can be added later -- just ensure that no existing transition referen
 PetriNetor logs diagnostics to the log channel `log/petrinetor` -- errors,
 warnings, and lifecycle events. The channel's behavior (severity threshold,
 agent alerts, terminal mirror) is configured on `log/petrinetor[log]`; see
-`doc:logohr`.
+`doc/logohr`.
 """
 
 

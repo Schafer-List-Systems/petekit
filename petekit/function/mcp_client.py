@@ -28,7 +28,7 @@ from petekit.text.buffer_manager import Buffer, HookPoint
 
 
 _MCP_CLIENT_SCOPE = "mcp:"
-_MCP_CLIENT_DOC_BUFFER = "doc:mcp_client"
+_MCP_CLIENT_DOC_BUFFER = "doc/mcp_client"
 _MCP_CLIENT_STATUS_SUFFIX = ":status"
 _MCP_CLIENT_TOOLS_SUFFIX = ":tools/"
 _MCP_CLIENT_RESOURCES_SUFFIX = ":resources/"
@@ -157,7 +157,7 @@ resources, and prompts are re-registered.
 MCPClient logs diagnostics to the log channel `log/mcp_client` -- errors,
 warnings, and connection lifecycle events. The channel's behavior (severity
 threshold, agent alerts, terminal mirror) is configured on
-`log/mcp_client[log]`; see `doc:logohr`.
+`log/mcp_client[log]`; see `doc/logohr`.
 """
 
 
@@ -922,7 +922,7 @@ async def _before_drop_status(
 
 class MCPClient(FunctionCaller, AgenticObject):
     """I connect to MCP servers and expose their tools as callable functions.
-    `doc:mcp_client` holds details.
+    `doc/mcp_client` holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:

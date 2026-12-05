@@ -34,7 +34,7 @@ _logger = logging.getLogger("croner")
 # -------------------------------------------------------------------------------------------------------------------- #
 
 
-_CRONER_DOC_BUFFER = "doc:cron"
+_CRONER_DOC_BUFFER = "doc/cron"
 
 _CRONER_DOC = f"""\
 ## Croner
@@ -44,7 +44,7 @@ The Croner attaches time-based actions to any buffer via [timer], [alarm],
 `[schedule]`, or `[event]` to schedule a timed action on that buffer. Only one
 option buffer per trigger type is allowed per origin buffer.
 The action's shape -- built-in actions, custom functions, and their
-creation-time verification -- is documented in `doc:actions`.
+creation-time verification -- is documented in `doc/actions`.
 
 ### Buffer Naming
 
@@ -207,7 +207,7 @@ Drop the option buffer (`[timer]`, `[alarm]`, or `[schedule]`) to remove the tri
 
 Croner logs diagnostics to the log channel `log/croner` -- errors, warnings,
 and lifecycle events. The channel's behavior (severity threshold, agent
-alerts, terminal mirror) is configured on `log/croner[log]`; see `doc:logohr`.
+alerts, terminal mirror) is configured on `log/croner[log]`; see `doc/logohr`.
 """
 
 
@@ -947,7 +947,7 @@ async def _after_drop_cron(
 
 class Croner(FunctionCaller, Logohr, AgenticObject):
     """I can set up timers, alarms and schedule events on buffers.
-    The doc:cron buffer holds the details."""
+    The doc/cron buffer holds the details."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)

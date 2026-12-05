@@ -16,7 +16,7 @@ _logger = logging.getLogger("logohr")
 _LOG_PREFIX = "log"
 _LOG_OPTION_SUFFIX = "log"
 _LOG_OPTION_PATTERN = r"^log/.+\[log\]$"
-_LOGOHR_DOC_BUFFER = "doc:logohr"
+_LOGOHR_DOC_BUFFER = "doc/logohr"
 
 # Ordered severity names -- the list index is the severity level.
 _SEVERITIES = ("debug", "info", "warning", "error", "critical")
@@ -177,7 +177,7 @@ async def _create_log_buffers(buffer_manager: StreamBufferManager, channel: str)
 class Logohr(StreamBufferManager):
     # """I give inheriting classes a per-channel log(): entries land in bounded,
     # time-indexed log streams that agents can read directly.
-    # `doc:logohr` holds details.
+    # `doc/logohr` holds details.
     # """
 
     def __init__(self, **kwargs: Any) -> None:

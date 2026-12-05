@@ -21,7 +21,11 @@ from ..text.option_buffer_manager import _origin_name_from_option_buffer_name
 
 
 _BASH_PROCESSES_BUFFER = "system:status:bash"
-_BASH_MANAGER_DOC_BUFFER = "doc:bash"
+
+# Output pipe read size -- one read grabs everything the pipe currently holds
+# up to this many bytes, so a burst of output becomes one batched write.
+_BASH_READ_CHUNK = 65536
+_BASH_MANAGER_DOC_BUFFER = "doc/bash"
 
 _logger = logging.getLogger("basher")
 
@@ -85,6 +89,8 @@ trailing newline.
 
 Read from `<origin>:stdout` for normal output, or `<origin>:stderr` for
 error output. Both are stream buffers — new output appears here as the process runs.
+Output is written in batches: a burst of lines lands as a single update,
+so per-update reactions fire once per batch, not once per line.
 
 ### Check if a process is still running
 
@@ -252,47 +258,79 @@ async def _terminate_bash_process(handle: BashHandle, grace: float = 5.0) -> Non
     handle.exit_code = process.returncode
 
 
+async def _pump_stream(
+    basher,
+    stream: asyncio.StreamReader | None,
+    buffer_name: str,
+) -> None:
+    """Drain one process output pipe into its buffer, batching complete lines.
+
+    Each read grabs whatever the pipe currently holds (up to one chunk), so a
+    burst of output becomes one batched write instead of one write per line --
+    per-write hooks fire once per batch. The trailing partial line is carried
+    as raw bytes, so a multi-byte character straddling chunk boundaries is not
+    corrupted; it completes on a later newline or at EOF.
+    """
+    # Guard: no pipe means nothing to stream.
+    if stream is None:
+        return
+
+    # We read the pipe in chunks, not lines -- a chunk ends wherever the
+    # bytes end. The carry holds a line torn mid-chunk until a later chunk
+    # or EOF completes it, so the buffer only ever receives whole lines.
+    carry = bytearray()
+
+    try:
+        # Drain: pull one chunk at a time until EOF.
+        while True:
+            chunk = await stream.read(_BASH_READ_CHUNK)
+            if not chunk:
+                break
+            carry += chunk
+
+            # Split complete lines off the carry; the torn tail stays for the next round.
+            parts = carry.split(b"\n")
+            carry = bytearray(parts.pop())
+            if not parts:
+                continue
+
+            # Append all complete lines in ONE write -- the buffer's append
+            # semantics turn the batch into the same lines a per-line write
+            # would have produced, with a single hook dispatch.
+            batch = b"\n".join(parts) + b"\n"
+            write_result = await basher.write_buffer(
+                buffer_name, batch.decode("utf-8", errors="replace")
+            )
+            if not write_result.get("ok"):
+                _logger.error(
+                    f"[_pump_stream] failed to append batch to '{buffer_name}': "
+                    f"{write_result.get('error')}"
+                )
+
+        # Flush: at EOF the carry holds the final, possibly unterminated line.
+        if carry:
+            write_result = await basher.write_buffer(
+                buffer_name, carry.decode("utf-8", errors="replace")
+            )
+            if not write_result.get("ok"):
+                _logger.error(
+                    f"[_pump_stream] failed to append final line to '{buffer_name}': "
+                    f"{write_result.get('error')}"
+                )
+    except asyncio.CancelledError:
+        # Silently absorb cancellation — the caller drives cleanup via gather.
+        pass
+
+
 async def _bash_read_loop(basher, handle: BashHandle) -> None:
     """Continuously read stdout and stderr from the process using concurrent tasks."""
     stdout = handle.process.stdout
     stderr = handle.process.stderr
 
-    # Stream: spin up two async line readers for stdout and stderr, writing each line to the respective buffer.
-    async def read_stdout() -> None:
-        # Guard: no pipe means nothing to stream.
-        if stdout is None:
-            return
-        try:
-            # Drain: read lines until EOF, writing each to the stdout buffer.
-            while True:
-                line_bytes = await stdout.readline()
-                if not line_bytes:
-                    break
-                line = line_bytes.decode("utf-8", errors="replace")
-                await basher.write_buffer(handle.stdout_buffer, line)
-        except asyncio.CancelledError:
-            # Silently absorb cancellation — the caller drives cleanup via gather.
-            pass
-
-    async def read_stderr() -> None:
-        # Guard: no pipe means nothing to_bash_send_hook stream.
-        if stderr is None:
-            return
-        try:
-            # Drain: read lines until EOF, writing each to the stderr buffer.
-            while True:
-                line_bytes = await stderr.readline()
-                if not line_bytes:
-                    break
-                line = line_bytes.decode("utf-8", errors="replace")
-                await basher.write_buffer(handle.stderr_buffer, line)
-        except asyncio.CancelledError:
-            # Silently absorb cancellation — the caller drives cleanup via gather.
-            pass
-
-    # Wait: drive both stream readers to completion or cancellation, then clean up.
-    out_task = asyncio.create_task(read_stdout())
-    err_task = asyncio.create_task(read_stderr())
+    # Stream: spin up two concurrent readers, one per pipe, each batching
+    # complete lines into single buffer writes.
+    out_task = asyncio.create_task(_pump_stream(basher, stdout, handle.stdout_buffer))
+    err_task = asyncio.create_task(_pump_stream(basher, stderr, handle.stderr_buffer))
     try:
         # Wait: drive both stream readers to completion.
         await asyncio.gather(out_task, err_task)
@@ -864,7 +902,7 @@ async def _after_drop_bash_option(
 
 class Basher(StreamBufferManager, AgenticObject):
     """I can run bash commands or scripts and interact with their input and output as stream buffers.
-    "doc:bash" holds details.
+    "doc/bash" holds details.
     """
 
     def __init__(self, **kwargs) -> None:

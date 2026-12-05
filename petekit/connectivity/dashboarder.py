@@ -44,7 +44,7 @@ _DASHBOARD_CARD_OPTION_BUFFER_PATTERN = r"^.+\[dashboard-card\]$"
 _DASHBOARD_SERVER_OPTION_BUFFER_PATTERN = r"^.+\[dashboard\]$"
 
 
-_DASHBOARDER_DOC_BUFFER = "doc:dashboarder"
+_DASHBOARDER_DOC_BUFFER = "doc/dashboarder"
 
 _DASHBOARD_SERVERS_BUFFER = "sys/dashboard_servers.json"
 
@@ -55,7 +55,7 @@ You mount GET and WebSocket endpoints on a pre-configured web server
 and fan out create/update/remove events to all connected browsers.
 Cards are placed on content buffers and subscribed to one or more dashboard servers.
 The action's shape -- built-in actions, custom functions, and their
-creation-time verification -- is documented in `doc:actions`.
+creation-time verification -- is documented in `doc/actions`.
 
 ### Workflow
 
@@ -154,14 +154,14 @@ The main page template buffer is served as a full HTML page. It must open a
 WebSocket by converting the page URL from HTTP to WebSocket using
 `location.href.replace('http', 'ws').replace('https', 'wss')`.
 
-See `doc:dashboarder:main.html` for a working example.
+See `doc/dashboarder.main.html` for a working example.
 
 #### Card template
 
 Each card type needs one template buffer with a `<template>` element and a
 JavaScript namespace that exposes `updateContent(event)`.
 
-See `doc:dashboarder:card.html` for a working example.
+See `doc/dashboarder.card.html` for a working example.
 
 #### Minimal workflow
 
@@ -187,7 +187,7 @@ re-renders on every update to my-data.
 Dashboarder logs diagnostics to the log channel `log/dashboarder` -- errors,
 warnings, and lifecycle events. The channel's behavior (severity threshold,
 agent alerts, terminal mirror) is configured on `log/dashboarder[log]`; see
-`doc:logohr`.
+`doc/logohr`.
 """
 
 # Default HTML served to the browser when the main page buffer is empty.
@@ -1531,7 +1531,7 @@ def _render_dashboard_servers_buffer() -> str:
 
 
 class Dashboarder(FunctionCaller, AgenticObject):
-    """I am a dashboarder -- `doc:dashboarder` holds details.
+    """I am a dashboarder -- `doc/dashboarder` holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:
@@ -1542,8 +1542,8 @@ class Dashboarder(FunctionCaller, AgenticObject):
 
         # Seed the canonical actions documentation -- idempotent across hosts.
         ensure_action_doc(self)
-        self._create_buffer(f"{_DASHBOARDER_DOC_BUFFER}:main.html", text=_DEFAULT_DASHBOARD_HTML)
-        self._create_buffer(f"{_DASHBOARDER_DOC_BUFFER}:card.html", text=_EXAMPLE_CARD_TEMPLATE)
+        self._create_buffer(f"{_DASHBOARDER_DOC_BUFFER}.main.html", text=_DEFAULT_DASHBOARD_HTML)
+        self._create_buffer(f"{_DASHBOARDER_DOC_BUFFER}.card.html", text=_EXAMPLE_CARD_TEMPLATE)
 
         # Subscribe to registry changes first, then seed the listing buffer --
         # both are sync and atomic, so no registration can slip between them.

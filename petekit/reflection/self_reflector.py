@@ -12,9 +12,9 @@ from petekit.text.buffer_manager import BufferManager
 from petekit.utils.text_formatters import format_dict_list_for_buffer
 
 
-# Managed buffer names — doc: namespace for reflection
-_REFLECT_SANDBOX_BUFFER = "doc:reflect:sandbox"
-_REFLECT_DYNAMIC_BUFFER = "doc:reflect:dynamic"
+# Managed buffer names — doc/ namespace for reflection
+_REFLECT_SANDBOX_BUFFER = "doc/reflect/sandbox"
+_REFLECT_DYNAMIC_BUFFER = "doc/reflect/dynamic"
 
 
 @dataclass
@@ -25,12 +25,12 @@ class ReflectionCatalog:
 
 
 class SelfReflector(BufferManager, AgenticObject):
-    """I have multiple `doc:...` documentation buffers.
+    """I have multiple `doc/...` documentation buffers.
     For example, I have
-    - doc:reflect:{sandbox,dynamic} — listing my member methods I can call on my `self`,
+    - doc/reflect/sandbox and doc/reflect/dynamic — listing my member methods I can call on my `self`,
       i.e. for each definition `f(...)` in that list, I can call `[await] self.f(...)`from within python.
       I will consult these buffers before writing Python code so I know which methods are available on my `self`.
-    BEFORE I decide what to do and where to read, I will lookup more `doc:...` buffers in the buffers list.
+    BEFORE I decide what to do and where to read, I will lookup more `doc/...` buffers in the buffers list.
     I need to read these buffers targeted as they may be very large.
     """
 

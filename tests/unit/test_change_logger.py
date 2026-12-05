@@ -32,7 +32,7 @@ async def tracked(cl):
 
 class TestDocBuffer:
     async def test_doc_buffer_seeded(self, cl):
-        assert cl.get_buffer("doc:changelog") is not None
+        assert cl.get_buffer("doc/changelog") is not None
 
 
 class TestOptionGuard:

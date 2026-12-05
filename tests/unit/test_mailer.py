@@ -29,7 +29,7 @@ async def _make_draft(mailer, name: str, header: dict, body: str | None = "hi th
 
 class TestConstruction:
     def test_doc_buffer_seeded(self, mailer):
-        assert mailer.get_buffer("doc:mailer") is not None
+        assert mailer.get_buffer("doc/mailer") is not None
 
 
 class TestHeaderGuard:

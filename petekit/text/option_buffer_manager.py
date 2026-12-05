@@ -15,7 +15,7 @@ from .buffer_manager import (
 _logger = logging.getLogger("option_buffer_manager")
 
 _OPTION_BUFFER_PATTERN = re.compile(r"^(.+)\[(.+)\]$")
-_OPTION_BUFFER_DOC_BUFFER = "doc:option_buffers"
+_OPTION_BUFFER_DOC_BUFFER = "doc/option_buffers"
 _OPTION_BUFFER_DOC = """\
 ## Option Buffers
 
@@ -144,7 +144,7 @@ def _register_origin_cascade_drop(
 
 
 class OptionBufferManager(BufferManager):
-    """Option buffers (named ORIGIN[option]) always require an existing origin buffer, and are dropped automatically when the origin is dropped. See doc:option_buffers for details."""
+    """Option buffers (named ORIGIN[option]) always require an existing origin buffer, and are dropped automatically when the origin is dropped. See doc/option_buffers for details."""
 
     def __init__(self, **kwargs: Any) -> None:
         # Initialize the base buffer manager.

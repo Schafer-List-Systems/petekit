@@ -27,7 +27,7 @@ _LOG_BUFFER = "system:log:stream_router"
 # Group 1 = origin buffer name, group 2 = routing table name.
 _ROUTING_TABLE_PATTERN = r"^(.+)\[routing_table:([^[]+)\]$"
 
-_STREAM_ROUTER_DOC_BUFFER = "doc:stream_router"
+_STREAM_ROUTER_DOC_BUFFER = "doc/stream_router"
 _STREAM_ROUTER_DOC = f"""\
 ## Stream Router
 
@@ -539,7 +539,7 @@ async def evaluate_condition(
 
 class StreamRouter(StreamBufferManager, FunctionManager, AgenticObject):
     """I can route appended text on streams conditionally to different output streams by creating routing table option buffers.
-    "doc:stream_router" holds details.
+    "doc/stream_router" holds details.
     """
 
     def __init__(self, **kwargs: Any) -> None:

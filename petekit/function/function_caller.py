@@ -43,7 +43,7 @@ async def _spill_to_buffer(caller, value: Any) -> str:
     return buf_name
 
 
-_FUNCTION_CALLER_DOC_BUFFER = "doc:function_caller"
+_FUNCTION_CALLER_DOC_BUFFER = "doc/function_caller"
 
 _FUNCTION_CALLER_DOC = """\
 ## FunctionCaller
@@ -59,12 +59,12 @@ arguments.
   are spilled to a temporary buffer `tmp:call:<id>` and returned as
   `result_buffer` -- read that buffer to obtain the value.
 
-Functions are registered through the function manager -- see `doc:function_manager`.
+Functions are registered through the function manager -- see `doc/function_manager`.
 
 FunctionCaller logs diagnostics to the log channel `log/function_caller` --
 errors, warnings, and invocation lifecycle events. The channel's behavior
 (severity threshold, agent alerts, terminal mirror) is configured on
-`log/function_caller[log]`; see `doc:logohr`.
+`log/function_caller[log]`; see `doc/logohr`.
 """
 
 

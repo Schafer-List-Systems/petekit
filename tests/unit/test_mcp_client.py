@@ -285,13 +285,13 @@ class TestCloseMcpClient:
 
 class TestDocBuffer:
     async def test_doc_buffer_mentions_headers(self, client):
-        doc = client.get_buffer("doc:mcp_client")
+        doc = client.get_buffer("doc/mcp_client")
         assert doc is not None
         assert "headers" in doc.get_text()
         assert "Authorization" in doc.get_text()
 
     async def test_doc_buffer_mentions_verify_ssl(self, client):
-        doc = client.get_buffer("doc:mcp_client")
+        doc = client.get_buffer("doc/mcp_client")
         assert doc is not None
         assert "verify_ssl" in doc.get_text()
         assert "self-signed" in doc.get_text()
@@ -299,7 +299,7 @@ class TestDocBuffer:
 
 class TestConstruction:
     def test_doc_buffer_seeded(self, client):
-        assert client.get_buffer("doc:mcp_client") is not None
+        assert client.get_buffer("doc/mcp_client") is not None
 
     def test_no_connections_initially(self, client):
         assert client._connections == {}

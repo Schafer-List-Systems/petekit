@@ -20,7 +20,7 @@ from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint, AfterU
 _logger = logging.getLogger(__name__)
 
 _CALLABLES_LIST_BUFFER = "sys/callables.json"
-_FUNCTION_MANAGER_DOC_BUFFER = "doc:function_manager"
+_FUNCTION_MANAGER_DOC_BUFFER = "doc/function_manager"
 
 
 _FUNCTION_MANAGER_DOC = """\
