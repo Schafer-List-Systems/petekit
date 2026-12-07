@@ -12,7 +12,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from peteos import tool, sandbox
+from peteos import tool
+from peteos.oap.decorators import sandbox
 from peteos.oap.agentic_object import AgenticObject
 
 from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint, AfterUpdateBuffer, BeforeUpdateBuffer, _sanitize_buffer_name

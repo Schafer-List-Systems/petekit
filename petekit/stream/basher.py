@@ -14,7 +14,8 @@ from datetime import datetime
 from typing import Any
 
 from peteos.oap.agentic_object import AgenticObject
-from peteos import sandbox, tool
+from peteos import tool
+from peteos.oap.decorators import sandbox
 from .stream_buffer_manager import StreamBufferManager
 from ..text.buffer_manager import Buffer, BufferManager, HookPoint
 from ..text.option_buffer_manager import _origin_name_from_option_buffer_name

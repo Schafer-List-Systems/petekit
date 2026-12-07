@@ -87,22 +87,20 @@ A Petri net buffer is a JSON object with a `type` field set to either `place` or
   "type": "transition",
   "action": {{
     "name": "!notify",
-    "action_config": {{
-      "prompt": "hello world"
-    }}
+    "prompt": "hello world"
   }},
   "consume": {{"p1": 1, "p2": 2}},
   "produce": {{"p3": 1}}
 }}
 ```
 
-- `action`  --  optional; when a string it names the function to call
-  (including built-in actions `!read`, `!touch`, `!notify`); when a dict it must have a `name` field
-  (the function or action to call) and an optional `kwargs` dict of keyword arguments
-  when `name` is `!notify` an optional `action_config` sub-dict may be present with `prompt`
-  (notification text, defaults to a timestamp header and buffer content)
-  and `persistent_thread_id` (conversation thread, auto-injected when absent)
-  omit the entire field when no action is needed
+- `action`  --  optional; omit when no action is needed. A JSON object with a
+  mandatory `name` field -- a built-in action (`!read`, `!touch`, `!notify`,
+  `!drop`) or a registered function name -- plus the action's own
+  configuration as flat keys: `!notify` takes `prompt` (notification text,
+  defaults to a timestamp header and buffer content) and
+  `persistent_thread_id` (conversation thread, auto-injected when absent).
+  The full action shape is documented in `doc/actions`.
 - `earliest_fire`  --  optional minimum delay in seconds before the transition can fire; omit when not needed
 - `latest_fire`  --  optional maximum delay in seconds before the transition must fire; omit when not needed
 - `consume`  --  optional dict of `{{"place_name": token_count}}` deducted from each pre-place when fired

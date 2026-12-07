@@ -64,20 +64,25 @@ A reaction can reject the event from happening.
 You register a reaction by creating an option buffer on the origin buffer.
 The four option buffers per origin are `ORIGIN[{_BEFORE_UPDATE_SUFFIX}]`,
 `ORIGIN[{_AFTER_UPDATE_SUFFIX}]`, `ORIGIN[{_BEFORE_DROP_SUFFIX}]`, and `ORIGIN[{_AFTER_DROP_SUFFIX}]`.
-Each holds a JSON dictionary mapping reaction keys to their configuration.
+Each holds a JSON dictionary with one mandatory `action` key: a single
+action object or a list of them, fired in order when the event occurs.
+The examples below show the shape in place.
 
 ### Reaction Types
 
-A reaction is either a **hook function** or a **built-in notification**.
+A reaction is either a **hook function** or a **built-in action**.
 
 #### Hook Function
 
-A named function from the function manager. The option buffer maps the
-function name to a description string:
+A named function from the function manager, fired with the action's own
+keys as its arguments plus the change context bound to declared
+parameters:
 
 ```json
 {{
-  "my_listener": "alerts the team of changes"
+  "action": {{
+    "name": "my_listener"
+  }}
 }}
 ```
 
@@ -85,15 +90,14 @@ The function must be registered in the function manager before use.
 
 #### Built-In Notification
 
-The special key `!notify` delivers the configured prompt to you. The option buffer
-maps `!notify` to a notification config dict:
+The built-in action `!notify` delivers a prompt to you:
 
 ```json
 {{
-  "!notify": {{
+  "action": {{
+    "name": "!notify",
     "prompt": "the origin buffer has changed",
-    "include_diff": false,
-    "description": "notifies the agent of changes to this buffer"
+    "include_diff": false
   }}
 }}
 ```
@@ -107,26 +111,25 @@ maps `!notify` to a notification config dict:
   the prompt automatically. Set this only if you know what you are doing --
   `null` redirects the prompt to a fresh ephemeral context; a thread ID
   string redirects it to that specific conversation instead.
-- `description` -- a hint explaining why this reaction exists
 
 #### Built-In Touch
 
-The special key `!touch` fires the update hooks of another buffer without
-changing its content. The option buffer maps `!touch` to a config dict:
+The built-in action `!touch` fires the update hooks of another buffer
+without changing its content:
 
 ```json
 {{
-  "!touch": {{
-    "buffer": "OTHERBUFFER[after_update]",
-    "description": "propagates this change to the other buffer"
+  "action": {{
+    "name": "!touch",
+    "buffer": "OTHERBUFFER[after_update]"
   }}
 }}
 ```
 
-- `buffer` -- required; the name of the buffer to touch. An empty write on
-  the target fires its update hooks unchanged -- the target's own reactions
-  run exactly as if the buffer had been edited. Only plain buffers can be
-  touched; streams reject the empty write.
+- `buffer` -- the name of the buffer to touch, defaulting to the origin.
+  An empty write on the target fires its update hooks unchanged -- the
+  target's own reactions run exactly as if the buffer had been edited.
+  Only plain buffers can be touched; streams reject the empty write.
 
 ### Behaviour
 
@@ -152,28 +155,19 @@ You can use a hook function, `!notify`, or `!touch` here.
 
 ### Function Signatures (Hook Function Reactions)
 
-Hook functions registered via option buffers must follow one of these signatures:
+A hook function is called with the action's own keys as its arguments.
+The change context binds to declared parameters the action does not
+already provide -- declare only what you need:
 
-#### UPDATE hooks -- fire on buffer updates (4 parameters)
+  - `origin` (`str`)   -- the origin buffer's name; always provided
+  - `old_text` (`str`) -- the content before the update; update points only
+  - `new_text` (`str`) -- the content after the update; update points only
 
-Hook fires with: `(buffer_manager, old_buffer, new_buffer, args)`
-
-Valid signatures:
-
-  - `(buffer_manager, Buffer, Buffer, Dict)`  -- receives Buffer objects directly
-  - `(buffer_manager, str, str, Dict)`        -- receives buffer text as strings
-
-#### DROP hooks -- fire on buffer drops (3 parameters)
-
-Hook fires with: `(buffer_manager, buffer, args)`
-
-Valid signatures:
-
-  - `(buffer_manager, Buffer, Dict)`  -- receives Buffer object directly
-  - `(buffer_manager, str, Dict)`     -- receives empty string (buffer already dropped)
-
-Functions are looked up via the function manager -- register your function there
-before referencing it in an option buffer.
+Every config key in the action must be a declared argument of the
+function, every required argument must be covered by the action or the
+context, and a declared type hint must match what the machinery passes.
+Functions are looked up via the function manager -- register your
+function there before referencing it in an option buffer.
 
 ### Setup Example
 
@@ -181,24 +175,26 @@ Suppose you have a dashboard view that needs to stay in sync with `MYBUFFER`
 and an audit log that must record every change to it.
 
 1. Ensure `update_dashboard` and `log_change` exist in the function manager.
-2. Create the option buffer `MYBUFFER[after_update]` with the function name as key:
+2. Create the option buffer `MYBUFFER[after_update]` with the actions to fire:
 
 ```json
 {{
-  "update_dashboard": "refreshes the dashboard view after changes",
-  "log_change": "records the change in the audit log"
+  "action": [
+    {{"name": "update_dashboard"}},
+    {{"name": "log_change"}}
+  ]
 }}
 ```
 
-3. The system registers each function as a post-update hook on `MYBUFFER` automatically.
+The system fires each action in order on every update of `MYBUFFER`.
 
 You can also attach a notification reaction:
 
 ```json
 {{
-  "!notify": {{
+  "action": {{
+    "name": "!notify",
     "prompt": "MYBUFFER was updated",
-    "description": "alerts me whenever this buffer changes",
     "trigger_on_noop": false
   }}
 }}

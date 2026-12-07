@@ -30,7 +30,8 @@ from .buffer import (
 
 
 from peteos.oap.agentic_object import AgenticObject
-from peteos import tool, sandbox
+from peteos import tool
+from peteos.oap.decorators import sandbox
 from peteos.utils.atomic import atomic_write_text
 from watchdog.events import FileMovedEvent
 from peteos.engine import Runner
