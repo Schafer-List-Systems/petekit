@@ -1,25 +1,24 @@
-"""Unit tests for WebScraper -- web fetching, rendering, and scraping into buffers."""
+"""Unit tests for WebScraper -- buffer-native web fetching and scraping."""
 
 from __future__ import annotations
 
 import asyncio
-import shutil
+import json
 import sys
+import time
 
 import pytest
-from fastapi.responses import PlainTextResponse
 
 sys.path.insert(0, "/home/frygge/projects/AIOS/peteos-kit")
 sys.path.insert(0, "/home/frygge/projects/AIOS/private/petekit/src/peteos/peteos")
 
-from petekit.connectivity.web_server import create_server, get_server, unregister_server
 from petekit.connectivity.web_scraper import WebScraper
 
 SAMPLE_HTML = "<html><body><a href='http://x'>link text</a><div>hello</div></body></html>"
 
-
-def _chrome_available() -> bool:
-    return any(shutil.which(binary) for binary in ("google-chrome", "chromium-browser", "chromium"))
+ORIGIN = "web/example"
+OPTION = f"{ORIGIN}[web]"
+STATUS = f"{ORIGIN}:status"
 
 
 @pytest.fixture
@@ -27,264 +26,276 @@ def scraper():
     return WebScraper()
 
 
-@pytest.fixture
-def html_buffer(scraper):
-    """A buffer holding sample HTML, as web_load_raw would produce."""
-
-    async def create(name: str = "web:raw#http://test") -> str:
-        await scraper.create_buffer(name, text=SAMPLE_HTML)
-        return name
-
-    return create
+async def _create_origin(scraper):
+    """Create the empty origin buffer, as the agent would."""
+    result = await scraper.create_buffer(ORIGIN, text="")
+    assert result.get("ok")
 
 
-class TestWebLoadRaw:
+async def _create_option(scraper, config: dict, overwrite: bool = False):
+    """Create (or rewrite) the option buffer with the given declaration."""
+    return await scraper.create_buffer(OPTION, text=json.dumps(config), overwrite=overwrite)
+
+
+class TestValidation:
     async def test_rejects_url_without_scheme(self, scraper):
-        result = await scraper.web_load_raw("example.com")
+        await _create_origin(scraper)
 
-        assert not result["ok"]
-        assert "http://" in result["error"]
+        result = await _create_option(scraper, {"url": "example.com", "mode": "raw"})
 
-    async def test_fetch_error_propagates(self, scraper, monkeypatch):
+        assert not result.get("ok")
+        assert "url" in result["error"]
+        assert scraper.get_buffer(STATUS) is None
+
+    async def test_rejects_unknown_mode(self, scraper):
+        await _create_origin(scraper)
+
+        result = await _create_option(scraper, {"url": "http://test.example", "mode": "crawl"})
+
+        assert not result.get("ok")
+        assert "unknown mode" in result["error"]
+
+    async def test_rejects_scrape_without_selector(self, scraper):
+        await _create_origin(scraper)
+
+        result = await _create_option(scraper, {"url": "http://test.example", "mode": "scrape"})
+
+        assert not result.get("ok")
+        assert "selector" in result["error"]
+
+    async def test_rejects_invalid_json(self, scraper):
+        await _create_origin(scraper)
+
+        result = await scraper.create_buffer(OPTION, text="not json")
+
+        assert not result.get("ok")
+        assert "not valid JSON" in result["error"]
+
+    async def test_rejected_option_leaves_origin_untouched(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+        await _create_option(scraper, {"url": "http://test.example", "mode": "raw"})
+        origin_before = scraper.get_buffer(ORIGIN).get_text()
+
+        result = await _create_option(scraper, {"url": "example.com", "mode": "raw"}, overwrite=True)
+
+        assert not result.get("ok")
+        assert scraper.get_buffer(ORIGIN).get_text() == origin_before
+
+
+class TestSyncFetch:
+    async def test_raw_fetch_fills_origin_and_status(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._format_for_buffer", lambda html: html)
+
+        result = await _create_option(scraper, {"url": "http://test.example", "mode": "raw"})
+
+        assert result.get("ok")
+        assert "link text" in scraper.get_buffer(ORIGIN).get_text()
+        status = json.loads(scraper.get_buffer(STATUS).get_text())
+        assert status["status"] == "done"
+        assert status["url"] == "http://test.example"
+        assert status["error"] is None
+        assert status["finished_at"] is not None
+
+    async def test_fetch_error_lands_in_status_not_origin(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr(
+            "petekit.connectivity.web_scraper._fetch_html",
+            lambda url, timeout=15: "Error: 401 unauthorized",
+        )
+
+        await _create_option(scraper, {"url": "http://test.example", "mode": "raw"})
+
+        origin = scraper.get_buffer(ORIGIN)
+        assert origin is not None and origin.get_text() == ""
+        status = json.loads(scraper.get_buffer(STATUS).get_text())
+        assert status["status"] == "error"
+        assert "401" in status["error"]
+
+    async def test_render_mode_uses_chrome(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._render_chrome", lambda url, timeout=15: SAMPLE_HTML)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._format_for_buffer", lambda html: html)
+
+        result = await _create_option(scraper, {"url": "http://test.example", "mode": "render"})
+
+        assert result.get("ok")
+        assert "link text" in scraper.get_buffer(ORIGIN).get_text()
+
+    async def test_scrape_extracts_selector_records(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+
+        result = await _create_option(
+            scraper, {"url": "http://test.example", "mode": "scrape", "selector": "a[href]", "attr": ["href"]}
+        )
+
+        assert result.get("ok")
+        records = json.loads(scraper.get_buffer(ORIGIN).get_text())
+        assert records[0]["href"] == "http://x"
+
+    async def test_scrape_without_attr_extracts_text(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+
+        await _create_option(scraper, {"url": "http://test.example", "mode": "scrape", "selector": "div"})
+
+        records = json.loads(scraper.get_buffer(ORIGIN).get_text())
+        assert records[0]["text"] == "hello"
+
+    async def test_scrape_reports_invalid_selector_in_status(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+
+        await _create_option(scraper, {"url": "http://test.example", "mode": "scrape", "selector": "a["})
+
+        status = json.loads(scraper.get_buffer(STATUS).get_text())
+        assert status["status"] == "error"
+        assert "invalid CSS selector" in status["error"]
+
+    async def test_scrape_with_single_attr_string(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+
+        await _create_option(scraper, {"url": "http://test.example", "mode": "scrape", "selector": "a[href]", "attr": "href"})
+
+        records = json.loads(scraper.get_buffer(ORIGIN).get_text())
+        assert records[0] == {"href": "http://x"}
+
+    async def test_scrape_zero_matches_writes_empty_result(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+
+        await _create_option(scraper, {"url": "http://test.example", "mode": "scrape", "selector": "table"})
+
+        status = json.loads(scraper.get_buffer(STATUS).get_text())
+        assert status["status"] == "done"
+
+    async def test_origins_are_independent(self, scraper, monkeypatch):
+        await scraper.create_buffer("web/first", text="")
+        await scraper.create_buffer("web/second", text="")
+
+        def fetch_by_url(url, timeout=15):
+            return SAMPLE_HTML if "first" in url else "<html><body><div>second page</div></body></html>"
+
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", fetch_by_url)
+        await scraper.create_buffer("web/first[web]", text=json.dumps({"url": "http://first.example", "mode": "raw"}))
+        await scraper.create_buffer("web/second[web]", text=json.dumps({"url": "http://second.example", "mode": "raw"}))
+
+        first = scraper.get_buffer("web/first").get_text()
+        second = scraper.get_buffer("web/second").get_text()
+        assert "link text" in first and "second page" in second
+        assert "second page" not in first
+
+    async def test_origin_name_with_slashes(self, scraper, monkeypatch):
+        origin = "web/docs/page"
+        await scraper.create_buffer(origin, text="")
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+
+        result = await scraper.create_buffer(
+            f"{origin}[web]", text=json.dumps({"url": "http://test.example", "mode": "raw"})
+        )
+
+        assert result.get("ok")
+        assert "link text" in scraper.get_buffer(origin).get_text()
+        status = json.loads(scraper.get_buffer(f"{origin}:status").get_text())
+        assert status["status"] == "done"
+
+    async def test_rewriting_option_reruns_request(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+        await _create_option(scraper, {"url": "http://test.example", "mode": "raw"})
+
+        await _create_option(scraper, {"url": "http://other.example", "mode": "raw"}, overwrite=True)
+
+        status = json.loads(scraper.get_buffer(STATUS).get_text())
+        assert status["url"] == "http://other.example"
+
+
+class TestAsyncFetch:
+    async def test_write_returns_immediately_and_status_signals_completion(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+
+        def slow_fetch(url, timeout=15):
+            time.sleep(0.2)
+            return SAMPLE_HTML
+
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", slow_fetch)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._format_for_buffer", lambda html: html)
+
+        result = await _create_option(scraper, {"url": "http://test.example", "mode": "raw", "sync": False})
+
+        assert result.get("ok")
+        status = json.loads(scraper.get_buffer(STATUS).get_text())
+        assert status["status"] == "running"
+        assert status["finished_at"] is None
+
+        # The background task completes and fills origin and status.
+        await asyncio.gather(*scraper._web_tasks)
+        assert "link text" in scraper.get_buffer(ORIGIN).get_text()
+        status = json.loads(scraper.get_buffer(STATUS).get_text())
+        assert status["status"] == "done"
+
+    async def test_async_fetch_error_lands_in_status(self, scraper, monkeypatch):
+        await _create_origin(scraper)
         monkeypatch.setattr(
             "petekit.connectivity.web_scraper._fetch_html",
             lambda url, timeout=15: "Error: connection refused",
         )
 
-        result = await scraper.web_load_raw("http://dead.example")
+        await _create_option(scraper, {"url": "http://dead.example", "mode": "raw", "sync": False})
+        await asyncio.gather(*scraper._web_tasks)
 
-        assert not result["ok"]
-        assert "Error" in result["error"]
+        status = json.loads(scraper.get_buffer(STATUS).get_text())
+        assert status["status"] == "error"
+        assert "connection refused" in status["error"]
 
-    async def test_load_stores_formatted_buffer_keyed_by_url(self, scraper, monkeypatch):
-        monkeypatch.setattr(
-            "petekit.connectivity.web_scraper._fetch_html",
-            lambda url, timeout=15: SAMPLE_HTML,
-        )
-        monkeypatch.setattr(
-            "petekit.connectivity.web_scraper._format_for_buffer",
-            lambda html: "formatted: " + html,
-        )
+    async def test_async_fetch_discards_result_when_option_dropped(self, scraper, monkeypatch):
+        """Dropping the option mid-flight deregisters the job -- the late
+        result is discarded and the dropped status buffer is not resurrected."""
+        await _create_origin(scraper)
 
-        result = await scraper.web_load_raw("http://test.example")
+        def slow_fetch(url, timeout=15):
+            time.sleep(0.3)
+            return SAMPLE_HTML
 
-        assert result["ok"]
-        assert result["buffer"] == "web:raw#http://test.example"
-        buf = scraper.get_buffer("web:raw#http://test.example")
-        assert buf is not None
-        assert "formatted: " in buf.get_text()
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", slow_fetch)
+        await _create_option(scraper, {"url": "http://test.example", "mode": "raw", "sync": False})
 
+        await scraper.drop_buffer(OPTION)
+        await asyncio.gather(*scraper._web_tasks)
 
-class TestWebRender:
-    async def test_rejects_url_without_scheme(self, scraper):
-        result = await scraper.web_render("example.com")
+        assert scraper.get_buffer(STATUS) is None
+        assert scraper.get_buffer(ORIGIN).get_text() == ""
 
-        assert not result["ok"]
-        assert "http://" in result["error"]
+    async def test_async_fetch_discards_result_when_origin_dropped(self, scraper, monkeypatch):
+        """A publish cannot resurrect a dropped origin."""
+        await _create_origin(scraper)
 
-    async def test_render_stores_buffer_keyed_by_url(self, scraper, monkeypatch):
-        monkeypatch.setattr(
-            "petekit.connectivity.web_scraper._render_chrome",
-            lambda url, timeout=30: SAMPLE_HTML,
-        )
-        monkeypatch.setattr(
-            "petekit.connectivity.web_scraper._format_for_buffer",
-            lambda html: "rendered: " + html,
-        )
+        def slow_fetch(url, timeout=15):
+            time.sleep(0.3)
+            return SAMPLE_HTML
 
-        result = await scraper.web_render("https://test.example")
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", slow_fetch)
+        await _create_option(scraper, {"url": "http://test.example", "mode": "raw", "sync": False})
 
-        assert result["ok"]
-        assert result["buffer"] == "web:render#https://test.example"
+        await scraper.drop_buffer(ORIGIN)
+        await asyncio.gather(*scraper._web_tasks)
 
+        assert scraper.get_buffer(ORIGIN) is None
 
-class TestWebScrape:
-    async def test_unknown_buffer_is_error(self, scraper):
-        result = await scraper.web_scrape("web:raw#missing", "a")
 
-        assert not result["ok"]
-        assert "no buffer named" in result["error"]
+class TestLifecycle:
+    async def test_dropping_option_drops_status(self, scraper, monkeypatch):
+        await _create_origin(scraper)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+        await _create_option(scraper, {"url": "http://test.example", "mode": "raw"})
+        assert scraper.get_buffer(STATUS) is not None
 
-    async def test_empty_tag_is_error(self, scraper, html_buffer):
-        name = await html_buffer()
+        drop_result = await scraper.drop_buffer(OPTION)
 
-        result = await scraper.web_scrape(name, "   ")
-
-        assert not result["ok"]
-        assert "tag must not be empty" in result["error"]
-
-    async def test_extracts_tag_attribute_into_derived_buffer(self, scraper, html_buffer):
-        name = await html_buffer()
-
-        result = await scraper.web_scrape(name, "a", "href")
-
-        assert result["ok"]
-        assert result["count"] == 1
-        key = "web:scrape:a#" + name
-        derived = scraper.get_buffer(key)
-        assert derived is not None
-        assert "http://x" in derived.get_text()
-
-    async def test_no_matches_reports_found_false(self, scraper, html_buffer):
-        name = await html_buffer()
-
-        result = await scraper.web_scrape(name, "table")
-
-        assert result["ok"]
-        assert result["found"] is False
-        assert scraper.get_buffer("web:scrape:table#" + name) is None
-
-
-class TestWebSelectCss:
-    async def test_unknown_buffer_is_error(self, scraper):
-        result = await scraper.web_select_css("web:raw#missing", "a")
-
-        assert not result["ok"]
-        assert "no buffer named" in result["error"]
-
-    async def test_empty_selector_is_error(self, scraper, html_buffer):
-        name = await html_buffer()
-
-        result = await scraper.web_select_css(name, "  ")
-
-        assert not result["ok"]
-        assert "selector must not be empty" in result["error"]
-
-    async def test_selects_by_css_with_attribute_list(self, scraper, html_buffer):
-        name = await html_buffer()
-
-        result = await scraper.web_select_css(name, "a[href]", ["href"])
-
-        assert result["ok"]
-        assert result["count"] == 1
-        key = "web:selector:a[href]#" + name
-        derived = scraper.get_buffer(key)
-        assert derived is not None
-        assert "http://x" in derived.get_text()
-
-    async def test_no_attr_extracts_text(self, scraper, html_buffer):
-        name = await html_buffer()
-
-        result = await scraper.web_select_css(name, "div")
-
-        assert result["ok"]
-        key = "web:selector:div#" + name
-        assert "hello" in scraper.get_buffer(key).get_text()
-
-    async def test_invalid_selector_is_error(self, scraper, html_buffer):
-        name = await html_buffer()
-
-        result = await scraper.web_select_css(name, "a[")
-
-        assert not result["ok"]
-        assert "invalid CSS selector" in result["error"]
-
-    async def test_no_matches_reports_found_false(self, scraper, html_buffer):
-        name = await html_buffer()
-
-        result = await scraper.web_select_css(name, "table")
-
-        assert result["ok"]
-        assert result["found"] is False
-
-
-class TestHttpStatusSurfacing:
-    """HTTP error statuses reach the agent as errors -- for the fetch via
-    httpx and, via the DevTools Protocol, for the render through Chrome."""
-
-    @pytest.fixture
-    async def test_server(self):
-        result = await create_server(name="scraper-status-test", port=0, host="127.0.0.1")
-        assert result is None
-        web = get_server("scraper-status-test")
-        port = web.config.server.servers[0].sockets[0].getsockname()[1]
-
-        async def ok_page() -> PlainTextResponse:
-            return PlainTextResponse("<html><body><p>scraper-ok-marker</p></body></html>", media_type="text/html")
-
-        async def unauthorized() -> PlainTextResponse:
-            return PlainTextResponse("<html><body>please log in</body></html>", status_code=401)
-
-        async def forbidden() -> PlainTextResponse:
-            return PlainTextResponse("<html><body>forbidden</body></html>", status_code=403)
-
-        async def auth_challenge() -> PlainTextResponse:
-            # A 401 with a WWW-Authenticate challenge -- headless Chrome
-            # stalls in its auth-required state instead of completing.
-            return PlainTextResponse(
-                "<html><body>credentials required</body></html>",
-                status_code=401,
-                headers={"WWW-Authenticate": 'Basic realm="scraper-test"'},
-            )
-
-        assert await web.mount_get("/ok", ok_page) is None
-        assert await web.mount_get("/unauthorized", unauthorized) is None
-        assert await web.mount_get("/forbidden", forbidden) is None
-        assert await web.mount_get("/auth-challenge", auth_challenge) is None
-
-        yield port
-
-        stop_error = await web.stop()
-        assert stop_error is None
-        await unregister_server("scraper-status-test")
-
-    async def test_load_raw_reports_http_error_status(self, scraper, test_server):
-        url = f"http://127.0.0.1:{test_server}/unauthorized"
-
-        # The tool runs its blocking fetch off the event loop -- the same loop
-        # this test server lives on -- so the request can be answered at all.
-        result = await scraper.web_load_raw(url, timeout=15)
-
-        assert not result["ok"]
-        assert "401" in result["error"]
-
-    async def test_render_reports_http_error_status(self, scraper, test_server):
-        if not _chrome_available():
-            pytest.skip("no Chrome binary available")
-
-        url = f"http://127.0.0.1:{test_server}/unauthorized"
-
-        result = await scraper.web_render(url, timeout=60)
-
-        assert not result["ok"]
-        assert "401" in result["error"]
-        assert scraper.get_buffer(f"web:render#{url}") is None
-
-    async def test_render_reports_forbidden_status(self, scraper, test_server):
-        if not _chrome_available():
-            pytest.skip("no Chrome binary available")
-
-        url = f"http://127.0.0.1:{test_server}/forbidden"
-
-        result = await scraper.web_render(url, timeout=60)
-
-        assert not result["ok"]
-        assert "403" in result["error"]
-
-    async def test_render_reports_auth_challenge(self, scraper, test_server):
-        """A 401 auth challenge stalls headless Chrome -- it must surface as
-        the server's rejection, not as a timeout."""
-        if not _chrome_available():
-            pytest.skip("no Chrome binary available")
-
-        url = f"http://127.0.0.1:{test_server}/auth-challenge"
-
-        result = await scraper.web_render(url, timeout=60)
-
-        assert not result["ok"]
-        assert "401" in result["error"]
-        assert "authentication" in result["error"]
-        assert scraper.get_buffer(f"web:render#{url}") is None
-
-    async def test_render_success_stores_page(self, scraper, test_server):
-        if not _chrome_available():
-            pytest.skip("no Chrome binary available")
-
-        url = f"http://127.0.0.1:{test_server}/ok"
-
-        result = await scraper.web_render(url, timeout=60)
-
-        assert result["ok"]
-        buf = scraper.get_buffer(f"web:render#{url}")
-        assert buf is not None
-        assert "scraper-ok-marker" in buf.get_text()
+        assert drop_result.get("ok")
+        assert scraper.get_buffer(STATUS) is None
+        assert scraper.get_buffer(ORIGIN) is not None

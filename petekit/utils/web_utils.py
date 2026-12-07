@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -305,31 +306,63 @@ def _navigate_and_collect(connection: Any, url: str, deadline: float) -> str:
     return dom
 
 
-def _format_for_buffer(content: str) -> str:
+def _parser_for(content: str) -> str:
+    """Return the bs4 parser features for the markup: XML for XML documents, HTML otherwise.
+
+    The XML declaration is the reliable marker -- RSS feeds, sitemaps, and
+    other XML documents carry it, HTML never does. Parsing XML with an HTML
+    parser is unreliable and triggers XMLParsedAsHTMLWarning.
+    """
+    return "lxml-xml" if content.lstrip().startswith("<?xml") else "lxml"
+
+
+def _parse_soup(content: str) -> tuple[Any, list[str]]:
+    """Parse markup into a soup, collecting the parser's warnings.
+
+    XML documents are parsed with the XML parser -- HTML-parsing them is
+    unreliable. Returns the soup and one message per warning the parser
+    emitted; the caller routes the messages to the owning agent, since a
+    caught warning means the parse degraded and the result may not match
+    expectations.
+    """
+    # Parse with the document-appropriate parser, capturing bs4's warnings
+    # -- simplefilter("always") overrides any ignore filters for the span.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        soup = BeautifulSoup(content, _parser_for(content))
+        diagnostics = [str(warning.message) for warning in caught]
+    return soup, diagnostics
+
+
+def _format_for_buffer(content: str) -> tuple[str, list[str]]:
     """Format content for storage in a buffer.
 
     - Tries to reformat JSON via json.loads + dumps(indent=2).
-    - Tries to reformat HTML/XML via BeautifulSoup prettify.
+    - Tries to reformat HTML/XML via BeautifulSoup prettify, parsing XML
+      documents with the XML parser.
     - Falls back to the original string if neither applies.
+
+    Returns the formatted content and one message per parser warning --
+    the caller routes them to the owning agent.
     """
     stripped = content.strip()
     if not stripped:
-        return content
+        return content, []
 
     if stripped.startswith("{") or stripped.startswith("["):
         try:
             parsed = json.loads(stripped)
-            return json.dumps(parsed, indent=2)
+            return json.dumps(parsed, indent=2), []
         except Exception:
             pass
 
     try:
-        soup = BeautifulSoup(content, "lxml")
-        return soup.prettify()
+        soup, diagnostics = _parse_soup(content)
+        return soup.prettify(), diagnostics
     except Exception:
         pass
 
-    return content
+    return content, []
 
 
 def _web_scrape(html: str, tag: str, attr: str | list[str] | None = None) -> list[dict]:
