@@ -363,28 +363,3 @@ def _format_for_buffer(content: str) -> tuple[str, list[str]]:
         pass
 
     return content, []
-
-
-def _web_scrape(html: str, tag: str, attr: str | list[str] | None = None) -> list[dict]:
-    """Extract structured data from HTML using a tag name and optional attribute specifier.
-
-    Args:
-        html: raw HTML string
-        tag: HTML tag name to match (e.g. "a", "img", "div")
-        attr: None -> extract text content of each element as {"text": ...}
-              str -> extract that attribute as {attr: value}
-              list[str] -> extract multiple attributes as {a: v1, b: v2, ...}
-
-    Returns:
-        List of dicts, one per matched tag.
-    """
-    soup = BeautifulSoup(html, "lxml")
-    results = []
-    for elem in soup.find_all(tag):
-        if attr is None:
-            results.append({"text": elem.get_text(strip=True)})
-        elif isinstance(attr, list):
-            results.append({a: elem.get(a, "") for a in attr})
-        else:
-            results.append({attr: elem.get(attr, "")})
-    return results

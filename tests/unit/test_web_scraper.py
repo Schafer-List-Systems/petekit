@@ -6,6 +6,7 @@ import asyncio
 import json
 import sys
 import time
+import warnings
 
 import pytest
 
@@ -71,6 +72,30 @@ class TestValidation:
         assert not result.get("ok")
         assert "not valid JSON" in result["error"]
 
+    async def test_rejects_non_object_json(self, scraper):
+        await _create_origin(scraper)
+
+        result = await scraper.create_buffer(OPTION, text="[]")
+
+        assert not result.get("ok")
+        assert "JSON object" in result["error"]
+
+    async def test_rejects_non_boolean_sync(self, scraper):
+        await _create_origin(scraper)
+
+        result = await _create_option(scraper, {"url": "http://test.example", "sync": "yes"})
+
+        assert not result.get("ok")
+        assert "sync" in result["error"]
+
+    async def test_rejects_invalid_timeout(self, scraper):
+        await _create_origin(scraper)
+
+        result = await _create_option(scraper, {"url": "http://test.example", "timeout": -5})
+
+        assert not result.get("ok")
+        assert "timeout" in result["error"]
+
     async def test_rejected_option_leaves_origin_untouched(self, scraper, monkeypatch):
         await _create_origin(scraper)
         monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
@@ -87,7 +112,7 @@ class TestSyncFetch:
     async def test_raw_fetch_fills_origin_and_status(self, scraper, monkeypatch):
         await _create_origin(scraper)
         monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
-        monkeypatch.setattr("petekit.connectivity.web_scraper._format_for_buffer", lambda html: html)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._format_for_buffer", lambda html: (html, []))
 
         result = await _create_option(scraper, {"url": "http://test.example", "mode": "raw"})
 
@@ -117,7 +142,7 @@ class TestSyncFetch:
     async def test_render_mode_uses_chrome(self, scraper, monkeypatch):
         await _create_origin(scraper)
         monkeypatch.setattr("petekit.connectivity.web_scraper._render_chrome", lambda url, timeout=15: SAMPLE_HTML)
-        monkeypatch.setattr("petekit.connectivity.web_scraper._format_for_buffer", lambda html: html)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._format_for_buffer", lambda html: (html, []))
 
         result = await _create_option(scraper, {"url": "http://test.example", "mode": "render"})
 
@@ -213,6 +238,44 @@ class TestSyncFetch:
         status = json.loads(scraper.get_buffer(STATUS).get_text())
         assert status["url"] == "http://other.example"
 
+    async def test_scrape_parses_rss_feed_as_xml(self, scraper, monkeypatch):
+        """XML documents (RSS feeds) parse with the XML parser -- the
+        declared records come out of the feed."""
+        await _create_origin(scraper)
+        rss = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<rss><channel><item><title>first post</title></item>"
+            "<item><title>second post</title></item></channel></rss>"
+        )
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: rss)
+
+        await _create_option(scraper, {"url": "http://test.example", "mode": "scrape", "selector": "item > title"})
+
+        records = json.loads(scraper.get_buffer(ORIGIN).get_text())
+        assert [record["text"] for record in records] == ["first post", "second post"]
+
+    async def test_parser_warnings_route_to_the_log_channel(self, scraper, monkeypatch):
+        """A parser warning lands in log/web_scraper -- the agent sees why
+        the content may not match the declaration."""
+        await _create_origin(scraper)
+
+        class _WarnFakeSoup:
+            def select(self, selector):
+                return []
+
+        def fake_beautifulsoup(content, parser):
+            warnings.warn("fake parser warning: XML parsed as HTML", stacklevel=1)
+            return _WarnFakeSoup()
+
+        monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", lambda url, timeout=15: SAMPLE_HTML)
+        monkeypatch.setattr("petekit.utils.web_utils.BeautifulSoup", fake_beautifulsoup)
+
+        await _create_option(scraper, {"url": "http://test.example", "mode": "scrape", "selector": "a[href]"})
+
+        log_buffer = scraper.get_buffer("log/web_scraper")
+        assert log_buffer is not None
+        assert "fake parser warning" in log_buffer.get_text()
+
 
 class TestAsyncFetch:
     async def test_write_returns_immediately_and_status_signals_completion(self, scraper, monkeypatch):
@@ -223,7 +286,7 @@ class TestAsyncFetch:
             return SAMPLE_HTML
 
         monkeypatch.setattr("petekit.connectivity.web_scraper._fetch_html", slow_fetch)
-        monkeypatch.setattr("petekit.connectivity.web_scraper._format_for_buffer", lambda html: html)
+        monkeypatch.setattr("petekit.connectivity.web_scraper._format_for_buffer", lambda html: (html, []))
 
         result = await _create_option(scraper, {"url": "http://test.example", "mode": "raw", "sync": False})
 
