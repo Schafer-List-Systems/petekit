@@ -290,100 +290,29 @@ def _get_persistence_manifest(bm: BufferManager) -> Path:
     return bm.instance_dir / "buffer_manager.json"
 
 
-def _migrate_old_manifests(bm: BufferManager) -> tuple[dict[str, dict], list[Path]]:
-    """Read legacy per-buffer .json manifest files into a consolidated manifest dict.
-
-    Scans the persistence directory for all .json files whose dict contains
-    kind, name, line_count, created_at, and modified_at. Returns a tuple of
-    the dict keyed by buffer name and the list of valid manifest paths, for
-    use in seeding bm._buffer_manifest and cleaning up legacy files after migration.
-    """
-    # Return an empty dict when the persistence directory has never been created.
-    dir = _get_persistence_dir(bm)
-    if not dir.exists():
-        return {}, []
-
-    # Find every .json file in the persistence directory, sorted for determinism.
-    manifest_files = sorted(dir.glob("**/*.json"))
-    result: dict[str, dict] = {}
-    valid_paths: list[Path] = []
-
-    # Walk each manifest file and migrate it into the result dict if it is valid.
-    for manifest_path in manifest_files:
-        # Parse the JSON file -- skip on any read or parse error.
-        try:
-            meta = json.loads(manifest_path.read_text())
-        except Exception:
-            continue
-
-        # Continue when the parsed content is not a dict or is missing required buffer fields.
-        if not isinstance(meta, dict):
-            continue
-        if not all(k in meta for k in ("kind", "name", "line_count", "created_at", "modified_at")):
-            continue
-        if meta["kind"] != "buffer":
-            continue
-
-        # Append this valid manifest to the result dict and record its path.
-        name = meta["name"]
-        result[name] = meta
-        valid_paths.append(manifest_path)
-
-    return result, valid_paths
-
-
 async def _restore_create_buffers(self: BufferManager) -> None:
     """Restore hook: re-creates buffers from persisted state after instance restoration.
 
-    Lists the buffer manager's persistence directory for buffer JSON manifests,
-    validates each, and re-creates the buffer with its original timestamps.
+    Loads the global manifest, validates each entry, and re-creates the
+    buffer with its original timestamps, oldest first.
     """
     # Ensure the persistence directory exists — nothing to restore if it was never persisted.
     dir = _get_persistence_dir(self)
     if not dir.exists():
         return
 
-    # Attempt to migrate legacy per-buffer .json manifest files as a fallback.
-    # This runs even when a global manifest exists, to back-fill any buffers not yet migrated.
-    legacy, legacy_paths = _migrate_old_manifests(self)
-    if legacy:
-        logging.warning(f"[_restore_create_buffers] found {len(legacy)} legacy buffer manifests -- migrating to global format")
-
     # Load the global manifest JSON that holds all buffer metadata keyed by name.
     manifest_path = _get_persistence_manifest(self)
-    if manifest_path.exists():
-        # Parse the global manifest JSON -- reject when the file is not valid JSON.
-        try:
-            global_manifest = json.loads(manifest_path.read_text())
-        except Exception as e:
-            # Reject on corrupt manifest -- the persistence directory exists but the manifest is unreadable.
-            _logger.error(f"[_restore_create_buffers] failed to parse global manifest at '{manifest_path}': {e}")
-            return
+    if not manifest_path.exists():
+        return
 
-        # Start from migrated legacy data as the base layer.
-        self._buffer_manifest = dict(legacy) if legacy else {}
-
-        # Overlay with the global manifest -- it is authoritative and overwrites any
-        # legacy entries that were also present in the global manifest.
-        self._buffer_manifest.update(global_manifest)
-
-        # If any legacy files were present, persist the merged manifest to disk
-        # and delete the old per-buffer manifest files now that they are migrated.
-        if legacy:
-            atomic_write_text(manifest_path, json.dumps(self._buffer_manifest, indent=2))
-            for old_manifest_path in legacy_paths:
-                old_manifest_path.unlink(missing_ok=True)
-    else:
-        # No global manifest exists yet — seed entirely from migrated legacy data
-        # and write it out so subsequent restarts use the global format.
-        if not legacy:
-            return
-        self._buffer_manifest = legacy
-        atomic_write_text(manifest_path, json.dumps(self._buffer_manifest, indent=2))
-        for old_manifest_path in legacy_paths:
-            old_manifest_path.unlink(missing_ok=True)
-
-    # Proceed to restore buffers from the merged in-memory buffer manifest.
+    # Parse the global manifest JSON -- reject when the file is not valid JSON.
+    try:
+        self._buffer_manifest = json.loads(manifest_path.read_text())
+    except Exception as e:
+        # Reject on corrupt manifest -- the persistence directory exists but the manifest is unreadable.
+        _logger.error(f"[_restore_create_buffers] failed to parse global manifest at '{manifest_path}': {e}")
+        return
 
     # Build a list of (created_at, buffer_name) entries and sort oldest first.
     valid_manifests: list[tuple[float, str, dict]] = []
@@ -450,13 +379,32 @@ async def _restore_create_buffers(self: BufferManager) -> None:
     finally:
         self._defer_manifest_write = False
 
+    # Garbage-collect manifest entries that point at nothing: no content
+    # file on disk and no buffer in memory. Init-seeded buffers carry no
+    # content file until their first write -- the in-memory check keeps
+    # them, and their next write re-registers the entry. Temporary
+    # entries are runtime facts and stay out of scope.
+    gc_names = [
+        name
+        for name, meta in self._buffer_manifest.items()
+        if meta.get("kind") != "temporary"
+        and name not in self._buffers
+        and not (dir / name).exists()
+    ]
+    for name in gc_names:
+        del self._buffer_manifest[name]
+    if gc_names:
+        logging.info(
+            f"[_restore_create_buffers] dropped {len(gc_names)} stale manifest entries "
+            f"-- no content file on disk and no buffer in memory"
+        )
+
     # Flush the manifest once -- hooks fired during restoration may have created
     # or updated buffers, so the in-memory manifest is authoritative here.
     _write_manifest(self)
 
     logging.info(
-        f"[_restore_create_buffers] restore complete: {restored_count}/{total_manifest_entries} buffers restored, "
-        f"{len(legacy)} legacy manifests migrated"
+        f"[_restore_create_buffers] restore complete: {restored_count}/{total_manifest_entries} buffers restored"
     )
 
     # Reconcile: the status buffer was created with an empty listing. Populate it once
