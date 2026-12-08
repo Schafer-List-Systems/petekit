@@ -14,7 +14,7 @@ import pytest
 from peteos.engine import Runner
 
 from petekit import BufferManager
-from petekit.text.buffer_manager import Buffer, BufferEntry, _cluster_lines_to_ranges, _handle_watchdog_created, _handle_watchdog_modified, _NO_BUFFER_, HookPoint, PatternHook, HookPointRegistry, _persist_buffer, _STATUS_BUFFER, _diff_buffer_name, _restore_create_buffers
+from petekit.text.buffer_manager import Buffer, BufferEntry, _cluster_lines_to_ranges, _handle_watchdog_created, _handle_watchdog_deleted, _handle_watchdog_modified, _NO_BUFFER_, HookPoint, PatternHook, HookPointRegistry, _persist_buffer, _STATUS_BUFFER, _diff_buffer_name, _restore_create_buffers
 
 
 @pytest.fixture
@@ -1373,3 +1373,75 @@ class TestTemporaryManifestEntries:
             meta.get("kind") == "temporary"
             for meta in bm._buffer_manifest.values()
         )
+
+
+class TestWatchdogDeleted:
+    """The deleted handler is the disk-to-memory drop path: an external file
+    deletion drops the buffer fully, a rejected drop re-creates the file from
+    memory, and a stale manifest entry is left for the boot-time garbage
+    collection."""
+
+    async def test_external_deletion_drops_the_buffer(self, persisted_bm):
+        result = await persisted_bm.create_buffer("watched", text="one\ntwo")
+        assert result["ok"]
+        content_path = persisted_bm.instance_dir / "buffer_manager" / "watched"
+
+        event = SimpleNamespace(src_path=str(content_path), is_directory=False)
+        await _handle_watchdog_deleted(persisted_bm, event)
+
+        assert persisted_bm.get_buffer("watched") is None
+        manifest = json.loads((persisted_bm.instance_dir / "buffer_manager.json").read_text())
+        assert "watched" not in manifest
+
+    async def test_rejected_drop_restores_the_file_from_memory(self, persisted_bm):
+        """A pre-drop hook rejection re-creates the file from the buffer in
+        memory -- through the temporary-entry atomic write, so the restore's
+        own tmp file cannot materialize as a buffer."""
+        def reject_drop(bm, buffer, args):
+            return "this buffer is protected"
+
+        persisted_bm.register_buffer_pattern_hook(
+            HookPoint.BEFORE_DROP_BUFFER, "guard", ".*", reject_drop
+        )
+        await persisted_bm.create_buffer("guarded", text="keep me")
+        content_path = persisted_bm.instance_dir / "buffer_manager" / "guarded"
+        content_path.unlink()
+
+        event = SimpleNamespace(src_path=str(content_path), is_directory=False)
+        await _handle_watchdog_deleted(persisted_bm, event)
+
+        # The drop was rejected: the buffer stays in memory and the file is
+        # restored from it.
+        assert persisted_bm.get_buffer("guarded") is not None
+        assert content_path.read_text() == "keep me"
+
+        # The restore's atomic write registered its tmp file as temporary --
+        # the created event for that tmp cannot materialize a buffer.
+        tmp_names = [
+            name for name, meta in persisted_bm._buffer_manifest.items()
+            if meta.get("kind") == "temporary"
+        ]
+        assert len(tmp_names) == 1
+        tmp_event = SimpleNamespace(
+            src_path=str(persisted_bm.instance_dir / "buffer_manager" / tmp_names[0]),
+            is_directory=False,
+        )
+        await _handle_watchdog_created(persisted_bm, tmp_event)
+        assert persisted_bm.get_buffer(tmp_names[0]) is None
+
+    async def test_stale_manifest_entry_is_left_to_the_boot_gc(self, persisted_bm):
+        """A manifest entry whose buffer and file are both gone has nothing to
+        restore -- the entry is left for the boot-time garbage collection."""
+        persisted_bm._buffer_manifest["phantom"] = {
+            "kind": "buffer", "name": "phantom", "line_count": 0,
+            "created_at": time.time(), "modified_at": time.time(),
+        }
+
+        event = SimpleNamespace(
+            src_path=str(persisted_bm.instance_dir / "buffer_manager" / "phantom"),
+            is_directory=False,
+        )
+        await _handle_watchdog_deleted(persisted_bm, event)
+
+        assert persisted_bm.get_buffer("phantom") is None
+        assert "phantom" in persisted_bm._buffer_manifest

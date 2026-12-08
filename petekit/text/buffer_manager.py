@@ -776,20 +776,30 @@ async def _handle_watchdog_deleted(bm: BufferManager, event: FileSystemEvent) ->
     if manifest is None:
         return
 
-    # Attempt to drop the buffer from memory -- the disk sync flag in metadata tells
-    # any pre-drop hooks that this is a disk-originated drop.
-    drop_args = {"_op": "drop_buffer", "name": buffer_name}
+    # Drop the buffer through the manager's full path: pre-drop hooks fire,
+    # the manifest entry is removed, and the manifest flush carries the
+    # removal onto disk.
     drop_result = await bm.drop_buffer(buffer_name)
 
-    # When the drop was rejected, restore the buffer file so the buffer on disk and
-    # in memory stay in sync. Re-create the file with the content from the manifest.
+    # When the drop failed, disk and memory have diverged and the file is
+    # re-created from the buffer in memory. A drop fails for two reasons: a
+    # pre-drop hook rejected it, or the buffer was never in memory -- a stale
+    # manifest entry whose file is already gone. The hook case restores the
+    # file; the stale case has nothing to restore and is left to the
+    # boot-time garbage collection.
     if isinstance(drop_result, dict) and not drop_result.get("ok", False):
+        buffer = bm.get_buffer(buffer_name)
+        if buffer is None:
+            _logger.error(
+                f"[_handle_watchdog_deleted] '{buffer_name}' has a manifest entry but no buffer "
+                f"in memory -- nothing to restore, the boot-time garbage collection cleans the entry"
+            )
+            return
         _logger.error(
             f"[_handle_watchdog_deleted] pre-drop hook rejected '{buffer_name}': "
             f"{drop_result.get('error', 'unknown')} -- restoring file on disk"
         )
-        restored_text = buffer_path.read_text()
-        atomic_write_text(buffer_path, restored_text)
+        _atomic_write_buffer_file(bm, buffer_path, buffer.get_text())
 
 
 async def _handle_watchdog_moved(bm: BufferManager, event: FileMovedEvent) -> None:
