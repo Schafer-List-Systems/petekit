@@ -969,18 +969,18 @@ def _dashboard_buffer_names_for_server_ids(dashboarder: Dashboarder, server_ids:
     return resolved
 
 
-def _declare_card_dependencies(dashboarder: Dashboarder, config: dict[str, Any], args: dict[str, Any]) -> None:
+def _declare_card_dependencies(dashboarder: Dashboarder, config: dict[str, Any], args: dict[str, Any], key: str = "dependencies") -> None:
     """Declare the card's dashboard, template, and on_click function dependencies on the shared args -- the buffer manager materializes them into the entry's depends_on."""
     # Declare each referenced dashboard buffer -- the restore's topological order then restores dashboards before their cards.
-    args.setdefault("dependencies", []).extend(_dashboard_buffer_names_for_server_ids(dashboarder, config.get("servers", [])))
+    args.setdefault(key, []).extend(_dashboard_buffer_names_for_server_ids(dashboarder, config.get("servers", [])))
 
     # Declare the card's template buffer -- the card renders its HTML shell from it and registers its refresh and drop-guard hooks on it.
-    args.setdefault("dependencies", []).append(config["template"])
+    args.setdefault(key, []).append(config["template"])
 
     # Declare the meta buffers of the on_click functions -- the guard resolves them by name, so their meta buffers must restore first.
     on_click = config.get("on_click")
     if on_click:
-        args.setdefault("dependencies", []).extend(action_dependencies(on_click))
+        args.setdefault(key, []).extend(action_dependencies(on_click))
 
 
 def _before_create_dashboard_card(
@@ -1032,6 +1032,8 @@ def _before_create_dashboard_card(
             if not isinstance(server_id, str):
                 return f"each 'servers' entry must be a string in '{option_buffer.name}'"
             if server_id not in dashboarder._dashboards:
+                # A rejected card reports its requirement set -- every referenced dashboard buffer, the template, and the on_click metas.
+                _declare_card_dependencies(dashboarder, config, args, key="required_dependencies")
                 return f"dashboard server with id '{server_id}' does not exist"
 
         # Reject when the card ID is already taken on any target dashboard --

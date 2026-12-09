@@ -484,7 +484,13 @@ async def before_update_option_buffer(
         context_types = {"origin": "str", "old_text": "str", "new_text": "str"}
     else:
         context_types = {"origin": "str"}
-    return validate_and_prepare_action_config(smart_buffer_manager, new_option_buffer, config, config["action"], context_types)
+
+    # A rejected hook reports its requirement set -- the action's function meta buffers.
+    prepare_error = validate_and_prepare_action_config(smart_buffer_manager, new_option_buffer, config, config["action"], context_types)
+    if prepare_error is not None:
+        _declare_hook_dependencies(smart_buffer_manager, new_option_buffer, args, key="required_dependencies")
+        return prepare_error
+    return None
 
 
 async def after_drop_origin_buffer(
@@ -517,6 +523,7 @@ def _declare_hook_dependencies(
     smart_buffer_manager: Any,
     option_buffer: Buffer,
     args: dict[str, Any],
+    key: str = "dependencies",
 ) -> None:
     """Declare the hook buffer's action function dependencies on the shared args -- the buffer manager materializes them into the entry's depends_on."""
     # Read the hook config -- an unreadable config declares nothing.
@@ -527,7 +534,7 @@ def _declare_hook_dependencies(
     # Declare the meta buffers of the action's functions -- the guard resolves them by name, so their meta buffers must restore first.
     hook_action = config.get("action")
     if hook_action:
-        args.setdefault("dependencies", []).extend(action_dependencies(hook_action))
+        args.setdefault(key, []).extend(action_dependencies(hook_action))
 
 
 async def after_update_option_buffer(

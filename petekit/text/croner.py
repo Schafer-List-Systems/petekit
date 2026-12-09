@@ -620,6 +620,8 @@ async def _before_update_timer(
 
     prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job["action"])
     if prepare_error:
+        # A rejected job reports its requirement set -- the origin and the action's function meta buffers.
+        _declare_job_dependencies(croner, new_buffer, args, key="required_dependencies")
         return prepare_error
 
     # Validate the timer interval using the dedicated helper.
@@ -674,6 +676,8 @@ async def _before_update_alarm(
 
     prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job["action"])
     if prepare_error:
+        # A rejected job reports its requirement set -- the origin and the action's function meta buffers.
+        _declare_job_dependencies(croner, new_buffer, args, key="required_dependencies")
         return prepare_error
 
     # Validate the alarm time using the dedicated helper.
@@ -728,6 +732,8 @@ async def _before_update_schedule(
 
     prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job["action"])
     if prepare_error:
+        # A rejected job reports its requirement set -- the origin and the action's function meta buffers.
+        _declare_job_dependencies(croner, new_buffer, args, key="required_dependencies")
         return prepare_error
 
     # Validate the crontab fields using the dedicated helper.
@@ -780,6 +786,8 @@ async def _before_update_event(
 
     prepare_error = validate_and_prepare_action_config(croner, new_buffer, job, job["action"])
     if prepare_error:
+        # A rejected job reports its requirement set -- the origin and the action's function meta buffers.
+        _declare_job_dependencies(croner, new_buffer, args, key="required_dependencies")
         return prepare_error
 
     # Validate the event datetime using the dedicated helper.
@@ -803,6 +811,7 @@ def _declare_job_dependencies(
     croner: Croner,
     option_buffer: Buffer,
     args: dict[str, Any],
+    key: str = "dependencies",
 ) -> None:
     """Declare the job's origin and action function dependencies on the shared args -- the buffer manager materializes them into the entry's depends_on."""
     # Derive the origin buffer name from the job option buffer name -- the job's action fires against it.
@@ -812,7 +821,7 @@ def _declare_job_dependencies(
         return
 
     # Declare the origin -- the Croner is not an OptionBufferManager, so no other hook declares this edge.
-    args.setdefault("dependencies", []).append(origin_name)
+    args.setdefault(key, []).append(origin_name)
 
     # Read the job config -- an unreadable config declares nothing.
     job_config = _read_option_buffer_config(croner, option_buffer.name)
@@ -822,7 +831,7 @@ def _declare_job_dependencies(
     # Declare the meta buffers of the action's functions -- the guard resolves them by name, so their meta buffers must restore first.
     job_action = job_config.get("action")
     if job_action:
-        args.setdefault("dependencies", []).extend(action_dependencies(job_action))
+        args.setdefault(key, []).extend(action_dependencies(job_action))
 
 
 async def _after_update_timer(

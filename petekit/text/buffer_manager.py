@@ -290,6 +290,93 @@ def _get_persistence_manifest(bm: BufferManager) -> Path:
     return bm.instance_dir / "buffer_manager.json"
 
 
+def _kahn_order_dependencies(nodes: dict[str, dict[str, Any]], edges: dict[str, set[str]], tag: str) -> list[tuple[str, dict[str, Any]]]:
+    """Order the nodes so every buffer follows its declared dependencies.
+
+    Returns (name, meta) pairs in emission order -- a buffer is emitted once
+    every dependency in its edge set has been emitted, and equal-timestamp
+    ties resolve oldest first like the previous stable sort. Unsatisfiable
+    remainders drain last with a loud log. Shared by the main restore pass
+    and the second pass over rejected buffers.
+    """
+    # Track the emission state across the ordering rounds.
+    emitted: set[str] = set()
+    pending = dict(nodes)
+    ordered: list[tuple[str, dict[str, Any]]] = []
+
+    # Round the emission until every node is ordered or drained.
+    while pending:
+        # Emit the ready buffers oldest first -- timestamps resolve ambiguity, and buffers without declarations fall back to pure created_at order.
+        ready = sorted(
+            (name for name in pending if edges[name] <= emitted),
+            key=lambda name: nodes[name]["created_at"],
+        )
+
+        # Drain unsatisfiable remainders last, oldest first -- stale edges and declared cycles can never become ready.
+        if not ready:
+            logging.warning(
+                f"[{tag}] dependency drain: {len(pending)} buffers with "
+                f"unsatisfiable or cyclic dependencies restored last: {sorted(pending)[:10]}"
+            )
+            for name in sorted(pending, key=lambda n: nodes[n]["created_at"]):
+                ordered.append((name, nodes[name]))
+            pending.clear()
+            break
+
+        # Emit the ready buffers -- each emission unlocks whatever was waiting on it.
+        for name in ready:
+            del pending[name]
+            emitted.add(name)
+            ordered.append((name, nodes[name]))
+
+    return ordered
+
+
+async def _attempt_buffer_restore(bm: BufferManager, name: str, meta: dict[str, Any], tag: str) -> tuple[bool, dict[str, Any] | None]:
+    """Attempt to restore one buffer from its manifest entry and content file.
+
+    Returns (restored, failure) -- restored is True when the buffer exists in
+    memory or was re-created, and failure is the create result when the
+    attempt was rejected, else None. Rejections are logged here because both
+    restore passes want the same loudness.
+    """
+    # Init-seeded buffers (docs, status, callables) are already in
+    # memory -- the constructor's version is authoritative, and the
+    # create would bounce off with 'already exists'.
+    if name in bm._buffers:
+        return True, None
+
+    # Guard: skip if the content file is absent -- nothing to restore.
+    content_path = _get_persistence_dir(bm) / name
+    if not content_path.exists():
+        return False, None
+
+    # Register this buffer in the in-memory buffer manifest.
+    bm._buffer_manifest[name] = meta
+
+    # Load the raw buffer content from the corresponding content file.
+    text = content_path.read_text()
+
+    # Re-create the buffer with its original timestamps.
+    created_at = meta.get("created_at")
+    modified_at = meta.get("modified_at")
+    metadata = {"created_at": created_at, "modified_at": modified_at or created_at}
+    try:
+        result = await _create_buffer_implementation(bm, name, text, False, metadata)
+    except Exception as e:
+        # Best-effort: non-critical restore -- log and continue.
+        logging.warning(f"[{tag}] failed to restore buffer '{name}': {e}")
+        return False, None
+
+    # A guard rejection returns instead of raising -- log it at the same
+    # loudness the watchdog handlers use, or the failure stays invisible.
+    if isinstance(result, dict) and not result.get("ok", False):
+        _logger.error(f"[{tag}] failed to restore buffer '{name}': {result.get('error', 'unknown')}")
+        return False, result
+
+    return True, None
+
+
 async def _restore_create_buffers(self: BufferManager) -> None:
     """Restore hook: re-creates buffers from persisted state after instance restoration.
 
@@ -328,84 +415,69 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         edges[name] = set(declared) if isinstance(declared, list) else set()
 
     # Order by Kahn's algorithm -- a buffer is emitted once every declared dependency has been emitted, and equal-timestamp ties resolve by manifest order like the previous stable sort.
-    emitted: set[str] = set()
-    pending = dict(nodes)
-    valid_manifests: list[tuple[float, str, dict]] = []
-    while pending:
-        # Emit the ready buffers oldest first -- timestamps resolve ambiguity, and buffers without declarations fall back to pure created_at order.
-        ready = sorted(
-            (name for name in pending if edges[name] <= emitted),
-            key=lambda name: nodes[name]["created_at"],
-        )
-
-        # Drain unsatisfiable remainders last, oldest first -- stale edges and declared cycles can never become ready.
-        if not ready:
-            logging.warning(
-                f"[_restore_create_buffers] dependency drain: {len(pending)} buffers with "
-                f"unsatisfiable or cyclic dependencies restored last: {sorted(pending)[:10]}"
-            )
-            for name in sorted(pending, key=lambda n: nodes[n]["created_at"]):
-                meta = nodes[name]
-                valid_manifests.append((meta["created_at"], name, meta))
-            pending.clear()
-            break
-
-        # Emit the ready buffers -- each emission unlocks whatever was waiting on it.
-        for name in ready:
-            del pending[name]
-            emitted.add(name)
-            meta = nodes[name]
-            valid_manifests.append((meta["created_at"], name, meta))
+    restore_order = _kahn_order_dependencies(nodes, edges, "_restore_create_buffers")
 
     # Restore each buffer from its manifest -- oldest first. The per-buffer persists
     # update the in-memory manifest; the file write is deferred to once after the
-    # loop -- an O(n) manifest write per creation is O(n^2) overall.
+    # loops -- an O(n) manifest write per creation is O(n^2) overall.
     self._defer_manifest_write = True
     try:
-        total_manifest_entries = len(valid_manifests)
+        # Track the totals for the completion log.
+        total_manifest_entries = len(restore_order)
         restored_count = 0
-        for _, name, meta in valid_manifests:
-            # Init-seeded buffers (docs, status, callables) are already in
-            # memory -- the constructor's version is authoritative, and the
-            # create would bounce off with 'already exists'.
-            if name in self._buffers:
+
+        # Collect the buffers rejected with a reported requirement set.
+        rejected: dict[str, list[str]] = {}
+
+        # Restore every buffer in declared-dependency order.
+        for name, meta in restore_order:
+            restored, failure = await _attempt_buffer_restore(self, name, meta, "_restore_create_buffers")
+
+            # Count the restored buffers toward the completion log.
+            if restored:
                 restored_count += 1
                 continue
 
-            # Extract the timestamps from the already-loaded manifest entry.
-            created_at = meta.get("created_at")
-            modified_at = meta.get("modified_at")
-
-            # Guard: skip if the content file is absent -- nothing to restore.
-            content_path = dir / name
-            if not content_path.exists():
+            # Pass over skips and raised exceptions -- neither carries a report to queue.
+            if failure is None:
                 continue
 
-            # Register this buffer in the in-memory buffer manifest.
-            self._buffer_manifest[name] = meta
+            # Queue the rejection when it reported a requirement set.
+            required = failure.get("required_dependencies")
+            if isinstance(required, list) and required:
+                rejected[name] = required
 
-            # Load the raw buffer content from the corresponding content file.
-            text = content_path.read_text()
+        # Re-attempt the rejected buffers once the first pass left some behind.
+        if rejected:
+            # Collect the rejected buffers' manifest entries.
+            rejected_nodes = {name: self._buffer_manifest[name] for name in rejected}
 
-            # Re-create the buffer with its original timestamps.
-            metadata = {"created_at": created_at, "modified_at": modified_at or created_at}
-            try:
-                result = await _create_buffer_implementation(self, name, text, False, metadata)
-            except Exception as e:
-                # Best-effort: non-critical restore -- log and continue.
-                logging.warning(f"[_restore_create_buffers] failed to restore buffer '{name}': {e}")
-                continue
+            # Keep only the edges among the rejected -- a dependency outside the set was satisfied by pass 1 or never rejected.
+            rejected_edges = {
+                name: set(dependencies) & set(rejected)
+                for name, dependencies in rejected.items()
+            }
 
-            # A guard rejection returns instead of raising -- log it at the same
-            # loudness the watchdog handlers use, or the failure stays invisible.
-            if isinstance(result, dict) and not result.get("ok", False):
-                _logger.error(
-                    f"[_restore_create_buffers] failed to restore buffer '{name}': "
-                    f"{result.get('error', 'unknown')}"
-                )
-                continue
+            # Order the re-attempts by the reported requirements.
+            second_order = _kahn_order_dependencies(rejected_nodes, rejected_edges, "_restore_create_buffers/second-pass")
 
-            restored_count += 1
+            # Announce the second pass -- the first pass left rejections behind.
+            logging.info(f"[_restore_create_buffers] second pass: re-attempting {len(rejected)} rejected buffers in reported-dependency order")
+
+            # Track the second-pass resolutions.
+            resolved = 0
+
+            # Re-attempt every rejected buffer in reported-dependency order.
+            for name, meta in second_order:
+                restored, _ = await _attempt_buffer_restore(self, name, meta, "_restore_create_buffers/second-pass")
+
+                # Count the resolved buffers toward the second-pass summary.
+                if restored:
+                    resolved += 1
+                    restored_count += 1
+
+            # Summarize the second pass -- the remainder retries on the next boot.
+            logging.info(f"[_restore_create_buffers] second pass resolved {resolved}/{len(rejected)} rejected buffers -- the remainder keep their manifest entries and retry on the next boot")
     finally:
         self._defer_manifest_write = False
 
@@ -917,6 +989,14 @@ def _materialize_dependencies(bm: BufferManager, name: str, args: dict[str, Any]
         _write_manifest(bm)
 
 
+def _rejection_result(args: dict[str, Any], rejection: Any) -> dict[str, Any]:
+    """Build the failure result for a rejected operation, surfacing the reported required dependencies."""
+    failure: dict[str, Any] = {"ok": False, "error": str(rejection)}
+    if args.get("required_dependencies"):
+        failure["required_dependencies"] = list(args["required_dependencies"])
+    return failure
+
+
 async def _create_buffer_implementation(
     bm: BufferManager,
     name: str,
@@ -980,7 +1060,7 @@ async def _create_buffer_implementation(
 
         pre_result = await buf._fire_hooks(bm, buffer_alias, HookPoint.BEFORE_UPDATE_BUFFER, update_args)
         if pre_result is not True and pre_result is not None:
-            return {"ok": False, "error": str(pre_result)}
+            return _rejection_result(update_args, pre_result)
 
         # Overwrite the buffer's content in place — keep created_at, update modified_at and lines.
         buf.modified_at = modified_at
@@ -1012,7 +1092,7 @@ async def _create_buffer_implementation(
         # Fire pre-create hooks — a rejection blocks the creation.
         pre_result = await buf._fire_hooks(bm, None, HookPoint.BEFORE_CREATE_BUFFER, create_args)
         if pre_result is not True and pre_result is not None:
-            return {"ok": False, "error": str(pre_result)}
+            return _rejection_result(create_args, pre_result)
 
         # Add the buffer to the manager's dict.
         # Add the buffer to the manager's dict.

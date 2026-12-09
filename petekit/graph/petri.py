@@ -694,6 +694,16 @@ async def _before_update_petri_node(
         config_or_error,
     )
     if validation_error is not None:
+        # A rejected transition reports its requirement set -- the predecessor
+        # and successor places and the action's function meta buffers.
+        if config_or_error.get("type") == "transition":
+            _declare_transition_dependencies(
+                petri,
+                _node_name_from_petri_buffer_name(new_buffer.name),
+                config_or_error,
+                args,
+                key="required_dependencies",
+            )
         return validation_error
 
     # When the place token count changes, set the last_updated_at timestamp on
@@ -722,6 +732,7 @@ def _declare_transition_dependencies(
     node_name: str,
     petri_config: dict[str, Any],
     args: dict[str, Any],
+    key: str = "dependencies",
 ) -> None:
     """Declare a transition's place and action function dependencies on the shared args.
 
@@ -739,10 +750,10 @@ def _declare_transition_dependencies(
 
     # Declare the places and the action's function meta buffers.
     if place_buffer_names:
-        args.setdefault("dependencies", []).extend(place_buffer_names)
+        args.setdefault(key, []).extend(place_buffer_names)
     action = petri_config.get("action")
     if isinstance(action, dict):
-        args.setdefault("dependencies", []).extend(action_dependencies(action))
+        args.setdefault(key, []).extend(action_dependencies(action))
 
 
 async def _after_update_petri_node(
