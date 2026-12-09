@@ -251,9 +251,9 @@ async def _after_update_origin(
     else:
         log_entry = f"{new_buffer.name} updated +{added} -{removed} ~{changed}\n"
 
-    # Ensure the log buffer exists before writing to it.
+    # Ensure the log buffer exists before writing to it -- the changelog option is declared as its dependency.
     if changelog.get_buffer(log_buffer_name) is None:
-        await changelog.create_stream_buffer(log_buffer_name)
+        await changelog.create_stream_buffer(log_buffer_name, dependencies=[changelog_option.name])
 
     # Write the log entry to the log buffer.
     write_result = await changelog.write_buffer(log_buffer_name, text=log_entry)

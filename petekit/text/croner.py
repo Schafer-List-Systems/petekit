@@ -17,11 +17,13 @@ from petekit.function.function_caller import FunctionCaller
 from petekit.text.buffer_manager import Buffer, HookPoint
 from petekit.log.logohr import Logohr
 from petekit.text.action import (
+    action_dependencies,
     ensure_action_doc,
     fire_action,
     validate_and_prepare_action_config,
 )
 from petekit.text.option_buffer_manager import (
+    _origin_name_from_option_buffer_name,
     _read_option_buffer_config,
 )
 
@@ -797,6 +799,32 @@ async def _before_update_event(
     return None
 
 
+def _declare_job_dependencies(
+    croner: Croner,
+    option_buffer: Buffer,
+    args: dict[str, Any],
+) -> None:
+    """Declare the job's origin and action function dependencies on the shared args -- the buffer manager materializes them into the entry's depends_on."""
+    # Derive the origin buffer name from the job option buffer name -- the job's action fires against it.
+    origin_name = _origin_name_from_option_buffer_name(option_buffer.name)
+    if origin_name is None:
+        _logger.error(f"[_declare_job_dependencies] buffer '{option_buffer.name}' does not match the option buffer pattern — hook should not have been invoked")
+        return
+
+    # Declare the origin -- the Croner is not an OptionBufferManager, so no other hook declares this edge.
+    args.setdefault("dependencies", []).append(origin_name)
+
+    # Read the job config -- an unreadable config declares nothing.
+    job_config = _read_option_buffer_config(croner, option_buffer.name)
+    if job_config is None:
+        return
+
+    # Declare the meta buffers of the action's functions -- the guard resolves them by name, so their meta buffers must restore first.
+    job_action = job_config.get("action")
+    if job_action:
+        args.setdefault("dependencies", []).extend(action_dependencies(job_action))
+
+
 async def _after_update_timer(
     croner: Croner,
     old_buffer: Buffer | None,
@@ -807,6 +835,9 @@ async def _after_update_timer(
 
     Creates the job if absent, then rearms it.
     """
+    # Declare the job's dependencies.
+    _declare_job_dependencies(croner, new_buffer, args)
+
     # Derive the origin buffer name from the timer option buffer name.
     origin = new_buffer.name.removesuffix("[timer]")
 
@@ -841,6 +872,9 @@ async def _after_update_alarm(
 
     Creates the job if absent, then rearms it.
     """
+    # Declare the job's dependencies.
+    _declare_job_dependencies(croner, new_buffer, args)
+
     # Derive the origin buffer name from the alarm option buffer name.
     origin = new_buffer.name.removesuffix("[alarm]")
 
@@ -864,6 +898,9 @@ async def _after_update_schedule(
 
     Creates the job if absent, then rearms it.
     """
+    # Declare the job's dependencies.
+    _declare_job_dependencies(croner, new_buffer, args)
+
     # Derive the origin buffer name from the schedule option buffer name.
     origin = new_buffer.name.removesuffix("[schedule]")
 
@@ -887,6 +924,9 @@ async def _after_update_event(
 
     Creates the job if absent, then rearms it.
     """
+    # Declare the job's dependencies.
+    _declare_job_dependencies(croner, new_buffer, args)
+
     # Derive the origin buffer name from the event option buffer name.
     origin = new_buffer.name.removesuffix("[event]")
 

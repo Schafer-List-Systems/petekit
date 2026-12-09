@@ -314,18 +314,48 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         _logger.error(f"[_restore_create_buffers] failed to parse global manifest at '{manifest_path}': {e}")
         return
 
-    # Build a list of (created_at, buffer_name) entries and sort oldest first.
-    valid_manifests: list[tuple[float, str, dict]] = []
-    for name, meta in self._buffer_manifest.items():
-        if not isinstance(meta, dict):
-            continue
-        created_at = meta.get("created_at")
-        if not created_at:
-            continue
-        valid_manifests.append((created_at, name, meta))
+    # Collect the restorable entries -- those with a created_at to order by.
+    nodes = {
+        name: meta
+        for name, meta in self._buffer_manifest.items()
+        if isinstance(meta, dict) and meta.get("created_at")
+    }
 
-    # Sort by creation time so that buffers are restored oldest first.
-    valid_manifests.sort(key=lambda x: x[0])
+    # Map each buffer to its declared dependencies -- only what classes declared, never derived from names.
+    edges = {}
+    for name, meta in nodes.items():
+        declared = meta.get("depends_on")
+        edges[name] = set(declared) if isinstance(declared, list) else set()
+
+    # Order by Kahn's algorithm -- a buffer is emitted once every declared dependency has been emitted, and equal-timestamp ties resolve by manifest order like the previous stable sort.
+    emitted: set[str] = set()
+    pending = dict(nodes)
+    valid_manifests: list[tuple[float, str, dict]] = []
+    while pending:
+        # Emit the ready buffers oldest first -- timestamps resolve ambiguity, and buffers without declarations fall back to pure created_at order.
+        ready = sorted(
+            (name for name in pending if edges[name] <= emitted),
+            key=lambda name: nodes[name]["created_at"],
+        )
+
+        # Drain unsatisfiable remainders last, oldest first -- stale edges and declared cycles can never become ready.
+        if not ready:
+            logging.warning(
+                f"[_restore_create_buffers] dependency drain: {len(pending)} buffers with "
+                f"unsatisfiable or cyclic dependencies restored last: {sorted(pending)[:10]}"
+            )
+            for name in sorted(pending, key=lambda n: nodes[n]["created_at"]):
+                meta = nodes[name]
+                valid_manifests.append((meta["created_at"], name, meta))
+            pending.clear()
+            break
+
+        # Emit the ready buffers -- each emission unlocks whatever was waiting on it.
+        for name in ready:
+            del pending[name]
+            emitted.add(name)
+            meta = nodes[name]
+            valid_manifests.append((meta["created_at"], name, meta))
 
     # Restore each buffer from its manifest -- oldest first. The per-buffer persists
     # update the in-memory manifest; the file write is deferred to once after the
@@ -497,13 +527,19 @@ def _persist_buffer(bm: BufferManager, buffer: Buffer) -> None:
 
     # Register the buffer metadata in the in-memory buffer manifest.
     is_new = buffer.name not in bm._buffer_manifest
-    bm._buffer_manifest[buffer.name] = {
+    previous = bm._buffer_manifest.get(buffer.name)
+    entry = {
         "kind": "buffer",
         "name": buffer.name,
         "line_count": len(buffer.lines),
         "created_at": buffer.created_at,
         "modified_at": buffer.modified_at,
     }
+
+    # Carry a declared depends_on over -- the persist layer must not discard ledger fields.
+    if previous is not None and previous.get("depends_on"):
+        entry["depends_on"] = previous["depends_on"]
+    bm._buffer_manifest[buffer.name] = entry
 
     # Update the global manifest on disk -- only for new buffers, and deferred
     # while a bulk restore is in flight: the in-memory manifest is current, and
@@ -856,12 +892,38 @@ def _initialize_buffer_hooks(
             buffer._hooks[hook_point][hook.name] = hook.callable
 
 
+def _materialize_dependencies(bm: BufferManager, name: str, args: dict[str, Any]) -> None:
+    """Replace the buffer's persisted depends_on with the dependencies declared during this operation."""
+    # Read the buffer's manifest entry -- absent when the buffer was never persisted or was dropped mid-operation.
+    entry = bm._buffer_manifest.get(name)
+    if entry is None:
+        return
+
+    # Collect the dependencies the hook chain declared -- hooks append while the chain executes, and the accumulated list is authoritative for the operation.
+    declared = args.get("dependencies") or []
+
+    # Skip when the declaration is unchanged -- an O(n) manifest rewrite per operation is O(n^2) overall.
+    if declared == (entry.get("depends_on") or []):
+        return
+
+    # Replace the persisted declaration -- merging would make dependencies only grow, and an empty list clears it.
+    if declared:
+        entry["depends_on"] = list(declared)
+    else:
+        entry.pop("depends_on", None)
+
+    # Flush the manifest -- deferred during a bulk restore, which flushes once after its last buffer.
+    if not bm._defer_manifest_write:
+        _write_manifest(bm)
+
+
 async def _create_buffer_implementation(
     bm: BufferManager,
     name: str,
     text: str | None = None,
     overwrite: bool = False,
     metadata: dict[str, Any] | None = None,
+    dependencies: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a buffer with the given name, text, and timestamps.
 
@@ -890,6 +952,10 @@ async def _create_buffer_implementation(
         "metadata": metadata,
     }
 
+    # Seed the declared dependencies -- the hooks accumulate into the same list, and materialization replaces the entry's depends_on with it.
+    if dependencies:
+        create_args["dependencies"] = list(dependencies)
+
     # Compute the proposed new lines from the provided text.
     new_lines = [
         BufferEntry(data=line, modified_at=modified_at, object_at=modified_at)
@@ -907,6 +973,11 @@ async def _create_buffer_implementation(
 
         # Gate the overwrite through pre-update hooks; a rejection blocks the replacement.
         update_args = {"_op": "create_buffer", "name": name, "text": text, "overwrite": overwrite}
+
+        # Seed the declared dependencies -- the hooks accumulate into the same list, and materialization replaces the entry's depends_on with it.
+        if dependencies:
+            update_args["dependencies"] = list(dependencies)
+
         pre_result = await buf._fire_hooks(bm, buffer_alias, HookPoint.BEFORE_UPDATE_BUFFER, update_args)
         if pre_result is not True and pre_result is not None:
             return {"ok": False, "error": str(pre_result)}
@@ -918,6 +989,9 @@ async def _create_buffer_implementation(
 
         # Fire post-update hooks now that the overwrite is committed.
         await buffer_alias._fire_hooks(bm, buf, HookPoint.AFTER_UPDATE_BUFFER, update_args)
+
+        # Materialize the dependencies the update hooks declared.
+        _materialize_dependencies(bm, name, update_args)
 
     # For new buffers: behave as a creation — gate through pre-create hooks, then create the buffer.
     else:
@@ -958,6 +1032,9 @@ async def _create_buffer_implementation(
         post_result = await buf._fire_hooks(bm, None, HookPoint.AFTER_CREATE_BUFFER, create_args)
         if post_result is not True and post_result is not None:
             post_result = str(post_result)
+
+        # Materialize the dependencies the creation hooks declared.
+        _materialize_dependencies(bm, name, create_args)
 
     # Signal whether this was a fresh creation or an overwrite, and how many lines were written.
     return {"ok": True, "created": not existed, "overwritten": existed, "lines": create_result.get("lines", 0)}

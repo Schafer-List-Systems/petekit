@@ -15,6 +15,8 @@ from .buffer_manager import (
 _logger = logging.getLogger("option_buffer_manager")
 
 _OPTION_BUFFER_PATTERN = re.compile(r"^(.+)\[(.+)\]$")
+# Hook-registration pattern for option buffer names -- the bracket content must not contain brackets, or the name would split ambiguously into origin and option.
+_OPTION_BUFFER_HOOK_PATTERN = r"^.+\[[^\[\]]+\]$"
 _OPTION_BUFFER_DOC_BUFFER = "doc/option_buffers"
 _OPTION_BUFFER_DOC = """\
 ## Option Buffers
@@ -143,6 +145,21 @@ def _register_origin_cascade_drop(
     )
 
 
+def _declare_origin_dependency(
+    buffer_manager: BufferManager,
+    new_buffer: Buffer,
+    args: dict[str, Any],
+) -> None:
+    """Post-create/post-update hook: declare the origin buffer as this option buffer's dependency, driving the restore's topological order."""
+    origin_name = _origin_name_from_option_buffer_name(new_buffer.name)
+    if origin_name is None:
+        _logger.error(f"[_declare_origin_dependency] buffer '{new_buffer.name}' does not match the option buffer pattern — hook should not have been invoked")
+        return None  # Not an option buffer — nothing to declare.
+
+    # Declare the origin on the shared args -- the buffer manager materializes the accumulated list into the entry's depends_on.
+    args.setdefault("dependencies", []).append(origin_name)
+
+
 class OptionBufferManager(BufferManager):
     """Option buffers (named ORIGIN[option]) always require an existing origin buffer, and are dropped automatically when the origin is dropped. See doc/option_buffers for details."""
 
@@ -157,12 +174,26 @@ class OptionBufferManager(BufferManager):
         self.register_buffer_pattern_hook(
             HookPoint.BEFORE_CREATE_BUFFER,
             "option_buffer_requires_origin",
-            r"^.+\[.+\]$",
+            _OPTION_BUFFER_HOOK_PATTERN,
             _reject_creation_if_origin_missing,
         )
         self.register_buffer_pattern_hook(
             HookPoint.AFTER_CREATE_BUFFER,
             "option_buffer_cascade_drop",
-            r"^.+\[.+\]$",
+            _OPTION_BUFFER_HOOK_PATTERN,
             _register_origin_cascade_drop,
+        )
+
+        # Declare the origin dependency on create and update for the restore's topological order.
+        self.register_buffer_pattern_hook(
+            HookPoint.AFTER_CREATE_BUFFER,
+            "option_buffer_declare_origin",
+            _OPTION_BUFFER_HOOK_PATTERN,
+            lambda bm, buffer, args: _declare_origin_dependency(bm, buffer, args),
+        )
+        self.register_buffer_pattern_hook(
+            HookPoint.AFTER_UPDATE_BUFFER,
+            "option_buffer_declare_origin",
+            _OPTION_BUFFER_HOOK_PATTERN,
+            lambda bm, old_buffer, new_buffer, args: _declare_origin_dependency(bm, new_buffer, args),
         )

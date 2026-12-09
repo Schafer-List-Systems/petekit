@@ -373,11 +373,13 @@ async def _register_function_with_hooks(
     function_name: str,
     origin_buffer: Buffer,
     origin_name: str,
+    dependencies: list[str],
 ) -> str | None:
     """Register a compiled proxy in the function manager and attach update and drop hooks on the origin buffer."""
     # Enlist the function in the function manager so callers can acquire and call it.
-    # Side effect: the callable becomes visible to get_function and callable refs are created.
-    register_result = await compiler.register_function(proxy, function_name)
+    # Side effect: the callable becomes visible to get_function and callable refs are created,
+    # and the declared dependencies materialize as the function meta buffer's depends_on.
+    register_result = await compiler.register_function(proxy, function_name, dependencies)
     if not register_result.get("ok"):
         return f"register failed for '{function_name}': {register_result.get('error')}"
 
@@ -713,7 +715,7 @@ async def _after_update_code_option(
     # Initial registration -- the buffer is new or the old config is absent.
     function_name = config.get("function_name")
     if old_buffer is None:
-        hook_error = await _register_function_with_hooks(compiler, proxy, function_name, origin_buffer, origin_name)
+        hook_error = await _register_function_with_hooks(compiler, proxy, function_name, origin_buffer, origin_name, [new_buffer.name])
         if hook_error is not None:
             await compiler.log("function_compiler", "error", f"{hook_error}")
         return None
@@ -722,7 +724,7 @@ async def _after_update_code_option(
     try:
         json.loads(old_buffer.get_text())
     except json.JSONDecodeError:
-        hook_error = await _register_function_with_hooks(compiler, proxy, function_name, origin_buffer, origin_name)
+        hook_error = await _register_function_with_hooks(compiler, proxy, function_name, origin_buffer, origin_name, [new_buffer.name])
         if hook_error is not None:
             await compiler.log("function_compiler", "error", f"{hook_error}")
         return None
@@ -840,8 +842,8 @@ async def _after_update_code(
         await compiler.log("function_compiler", "error", f"compile failed for '{func_name}': {e}")
         return None
 
-    # Update the registered callable with the newly compiled proxy.
-    update_result = await compiler.update_registered_function(proxy, func_name)
+    # Update the registered callable with the newly compiled proxy -- the config option buffer remains the registration site.
+    update_result = await compiler.update_registered_function(proxy, func_name, dependencies=[config_buffer_name])
     if not update_result.get("ok"):
         await compiler.log("function_compiler", "error", f"update failed for '{func_name}': {update_result.get('error')}")
 

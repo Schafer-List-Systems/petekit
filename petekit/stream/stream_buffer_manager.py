@@ -19,6 +19,7 @@ from ..text.buffer_manager import (
     Buffer,
     BufferManager,
     HookPoint,
+    _create_buffer_implementation,
     _over_size_hint,
 )
 from ..text.option_buffer_manager import (
@@ -398,15 +399,17 @@ class StreamBufferManager(OptionBufferManager, AgenticObject):
         name: str,
         text: str | None = None,
         overwrite: bool = False,
+        dependencies: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create a buffer and its [stream] option buffer in one call.
 
         This is a convenience wrapper around two create_buffer calls.
         The origin buffer and the "name[stream]" option buffer are created together.
+        The declared dependencies materialize as the origin buffer's depends_on.
         Returns the result of the origin buffer creation.
         """
-        # Create the origin buffer first.
-        result = await self.create_buffer(name, text=text, overwrite=overwrite)
+        # Create the origin buffer first -- the declared dependencies seed its declaration channel.
+        result = await _create_buffer_implementation(self, name, text, overwrite, None, dependencies)
         if not result.get("ok"):
             return result
 

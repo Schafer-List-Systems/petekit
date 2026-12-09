@@ -28,7 +28,7 @@ from petekit.graph.grapher import (
 )
 from petekit.text.buffer_manager import HookPoint
 from petekit.text.buffer_manager import Buffer
-from petekit.text.action import ensure_action_doc, fire_action, validate_and_prepare_action_config
+from petekit.text.action import action_dependencies, ensure_action_doc, fire_action, validate_and_prepare_action_config
 from petekit.log.logohr import Logohr
 
 
@@ -717,6 +717,34 @@ async def _before_update_petri_node(
     return None
 
 
+def _declare_transition_dependencies(
+    petri: PetriNetor,
+    node_name: str,
+    petri_config: dict[str, Any],
+    args: dict[str, Any],
+) -> None:
+    """Declare a transition's place and action function dependencies on the shared args.
+
+    The net is two-colored: transitions connect only to places, and places
+    declare nothing back -- transition-to-place edges can never form cycles.
+    """
+    # Collect the predecessor and successor places -- the transition consumes
+    # from the predecessors and produces into the successors.
+    place_buffer_names: list[str] = []
+    for node_names in (get_predecessors(petri, node_name) or [], get_successors(petri, node_name) or []):
+        for place_name in node_names:
+            place_buffer_name = _petri_buffer_name_from_node_name(place_name)
+            if place_buffer_name not in place_buffer_names:
+                place_buffer_names.append(place_buffer_name)
+
+    # Declare the places and the action's function meta buffers.
+    if place_buffer_names:
+        args.setdefault("dependencies", []).extend(place_buffer_names)
+    action = petri_config.get("action")
+    if isinstance(action, dict):
+        args.setdefault("dependencies", []).extend(action_dependencies(action))
+
+
 async def _after_update_petri_node(
     petri: PetriNetor,
     old_buffer: Buffer | None,
@@ -732,12 +760,19 @@ async def _after_update_petri_node(
     # Derive the node name from the buffer name.
     node_name = _node_name_from_petri_buffer_name(new_buffer.name)
 
+    # Read the petri config once -- unreadable configs declare nothing.
+    petri_config = _get_petri_config(petri, new_buffer)
+
+    # Transitions declare their place and action function dependencies --
+    # places are post-processed for token state below.
+    if not isinstance(petri_config, str) and petri_config.get("type") == "transition":
+        _declare_transition_dependencies(petri, node_name, petri_config, args)
+
     # Skip post-processing for transitions -- no token state to manage here.
     if petri._petri_transitions.get(node_name) is not None:
         return
 
     # Reject if the petri config cannot be read.
-    petri_config = _get_petri_config(petri, new_buffer)
     if isinstance(petri_config, str):
         await petri.log("petrinetor", "error", f"node '{node_name}' petri config unreadable: {petri_config}")
         return

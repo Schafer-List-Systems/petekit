@@ -19,7 +19,7 @@ from mcp_types import TextContent, Tool
 from peteos.oap.agentic_object import AgenticObject
 
 from petekit.function.function_caller import FunctionCaller
-from petekit.text.buffer_manager import Buffer, HookPoint
+from petekit.text.buffer_manager import Buffer, HookPoint, _create_buffer_implementation
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -226,10 +226,13 @@ async def _on_session_terminated(
         except json.JSONDecodeError:
             status = {}
         status["status"] = "disconnected"
-        await mcp_client.create_buffer(
+        await _create_buffer_implementation(
+            mcp_client,
             status_name,
-            text=json.dumps(status, indent=2, ensure_ascii=False),
-            overwrite=True,
+            json.dumps(status, indent=2, ensure_ascii=False),
+            True,
+            None,
+            [_config_buffer_name(name)],
         )
 
     # Write inactive flag to the config buffer.
@@ -400,10 +403,13 @@ async def _open_mcp_client(
 
     # Write the status summary buffer at mcp:<name>:status.
     status_name = _status_buffer_name(name)
-    status_result = await mcp_client.create_buffer(
+    status_result = await _create_buffer_implementation(
+        mcp_client,
         status_name,
-        text=json.dumps(status_content, indent=2, ensure_ascii=False),
-        overwrite=True,
+        json.dumps(status_content, indent=2, ensure_ascii=False),
+        True,
+        None,
+        [_config_buffer_name(name)],
     )
     if not status_result.get("ok"):
         await mcp_client.log("mcp_client", "error", f"failed to create status buffer '{status_name}': {status_result.get('error')}")
@@ -426,15 +432,19 @@ async def _open_mcp_client(
             wrapper,
             tool.description or wrapper.__doc__,
             tool.description or "",
+            [tool_buffer_name],
         )
         if not create_result.get("ok"):
             await mcp_client.log("mcp_client", "error", f"failed to register function '{func_name}': {create_result.get('error')}")
 
         # Write the tool detail buffer at mcp:<name>:tools/<tool_name>.
-        tool_result = await mcp_client.create_buffer(
+        tool_result = await _create_buffer_implementation(
+            mcp_client,
             tool_buffer_name,
-            text=json.dumps(tool.model_dump(), indent=2, ensure_ascii=False),
-            overwrite=True,
+            json.dumps(tool.model_dump(), indent=2, ensure_ascii=False),
+            True,
+            None,
+            [_config_buffer_name(name)],
         )
         if not tool_result.get("ok"):
             await mcp_client.log("mcp_client", "error", f"failed to create tool buffer '{tool_buffer_name}': {tool_result.get('error')}")
@@ -443,10 +453,13 @@ async def _open_mcp_client(
     # Serialize the resource object directly and write it as JSON.
     for resource in resources:
         resource_name = _resource_buffer_name(name, resource.name)
-        resource_result = await mcp_client.create_buffer(
+        resource_result = await _create_buffer_implementation(
+            mcp_client,
             resource_name,
-            text=json.dumps(resource.model_dump(), indent=2, ensure_ascii=False),
-            overwrite=True,
+            json.dumps(resource.model_dump(), indent=2, ensure_ascii=False),
+            True,
+            None,
+            [_config_buffer_name(name)],
         )
         if not resource_result.get("ok"):
             await mcp_client.log("mcp_client", "error", f"failed to create resource buffer '{resource_name}': {resource_result.get('error')}")
@@ -455,10 +468,13 @@ async def _open_mcp_client(
     # Serialize the prompt object directly and write it as JSON.
     for prompt in prompts:
         prompt_name = _prompt_buffer_name(name, prompt.name)
-        prompt_result = await mcp_client.create_buffer(
+        prompt_result = await _create_buffer_implementation(
+            mcp_client,
             prompt_name,
-            text=json.dumps(prompt.model_dump(), indent=2, ensure_ascii=False),
-            overwrite=True,
+            json.dumps(prompt.model_dump(), indent=2, ensure_ascii=False),
+            True,
+            None,
+            [_config_buffer_name(name)],
         )
         if not prompt_result.get("ok"):
             await mcp_client.log("mcp_client", "error", f"failed to create prompt buffer '{prompt_name}': {prompt_result.get('error')}")

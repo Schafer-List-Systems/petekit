@@ -10,7 +10,7 @@ import re
 from typing import Any, Callable, Dict
 
 from .stream_buffer_manager import StreamBufferManager
-from ..function.function_manager import FunctionManager
+from ..function.function_manager import FunctionManager, _meta_buffer_name
 from ..text.buffer_manager import (
     Buffer,
     BufferManager,
@@ -255,6 +255,47 @@ async def after_create_routing_table(
             _logger.error(f"[after_create_routing_table] failed to create fallthrough '{default_fallthrough_name}': {create_result.get('error')}")
 
 
+def _declare_routing_dependencies(config: dict, args: dict[str, Any]) -> None:
+    """Declare the routing table's output stream and condition function dependencies on the shared args.
+
+    Condition functions are anchor-agnostic: their meta buffers are derived by
+    convention, whether the function comes from the regex condition factory,
+    the function compiler, or any other registration path.
+    """
+    # Collect the output streams and the condition functions' meta buffers --
+    # "true"/"false" are built-ins, negations resolve to their inner condition.
+    dependencies: list[str] = []
+    for entry in config.get("routing_table", []):
+        # Skip malformed entries -- the guard rejects them before the update commits.
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            continue
+        conditions, output_stream = entry
+
+        # Declare the output stream -- the dispatch writes the matched text into it.
+        if isinstance(output_stream, str) and output_stream and output_stream not in dependencies:
+            dependencies.append(output_stream)
+
+        # Declare each condition's meta buffer -- negations resolve to their inner condition.
+        for condition_name in conditions if isinstance(conditions, list) else []:
+            if not isinstance(condition_name, str) or not condition_name:
+                continue
+            inner = condition_name[1:] if condition_name.startswith("!") else condition_name
+            if inner.lower() in ("true", "false"):
+                continue
+            meta_buffer_name = _meta_buffer_name(inner)
+            if meta_buffer_name not in dependencies:
+                dependencies.append(meta_buffer_name)
+
+    # Declare the configured fallthrough stream -- the default one is created by the router itself.
+    fallthrough = config.get("fallthrough")
+    if isinstance(fallthrough, str) and fallthrough and fallthrough not in dependencies:
+        dependencies.append(fallthrough)
+
+    # Declare the collected dependencies -- the accumulated list replaces the entry's depends_on.
+    if dependencies:
+        args.setdefault("dependencies", []).extend(dependencies)
+
+
 def before_update_routing_table(
     processor: BufferManager,
     old_option_buffer: Buffer | None,
@@ -309,6 +350,9 @@ def before_update_routing_table(
     ft = config.get("fallthrough")
     if ft is not None and (not isinstance(ft, str) or not ft):
         return f"'{new_option_buffer.name}' fallthrough must be a non-empty string"
+
+    # Declare the routing table's dependencies -- output streams and condition function meta buffers.
+    _declare_routing_dependencies(config, args)
 
     return None
 

@@ -570,8 +570,10 @@ async def _after_create_condition_option(
         return None
 
     # Create and register the condition function via register_function (gives ref_count support).
+    # The [regex_condition] option buffer is the registration site -- the function
+    # meta buffer depends on it, and its origin edge covers the pattern buffer.
     condition_fn = _make_condition(origin_name, factory._read_buffer, condition_name)
-    register_result = await factory.register_function(condition_fn, condition_name)
+    register_result = await factory.register_function(condition_fn, condition_name, [buffer.name])
     if not register_result.get("ok"):
         _logger.error(f"[_after_create_condition_option] register failed for '{condition_name}': {register_result.get('error')}")
         return None

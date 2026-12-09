@@ -16,11 +16,12 @@ from peteos import tool
 from peteos.oap.decorators import sandbox
 from peteos.oap.agentic_object import AgenticObject
 
-from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint, AfterUpdateBuffer, BeforeUpdateBuffer, _sanitize_buffer_name
+from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint, AfterUpdateBuffer, BeforeUpdateBuffer, _sanitize_buffer_name, _create_buffer_implementation
 
 _logger = logging.getLogger(__name__)
 
 _CALLABLES_LIST_BUFFER = "sys/callables.json"
+_FUNCTIONS_META_BUFFER_PREFIX = "sys/functions/"
 _FUNCTION_MANAGER_DOC_BUFFER = "doc/function_manager"
 
 
@@ -30,9 +31,20 @@ _FUNCTION_MANAGER_DOC = """\
 The FunctionManager holds registered callables in `sys/callables.json`. That buffer
 is the authoritative list of every live callable -- its name, signature, and module.
 
-Do not edit this buffer manually -- it is managed automatically by the FunctionManager
-and protected against unauthorized modification.
+Every registered function additionally owns a meta buffer under `sys/functions/`,
+named after the function (e.g. `sys/functions/halt.json`). The meta buffer describes
+the function -- signature, doc, module -- and carries the buffer dependencies that
+were declared at registration time, so the buffer restore can order function
+providers before their users. Dropping the function drops its meta buffer.
+
+Do not edit `sys/callables.json` or the meta buffers manually -- they are managed
+automatically by the FunctionManager and protected against unauthorized modification.
 """
+
+
+def _meta_buffer_name(function_name: str) -> str:
+    """Return the meta buffer name for a function -- deterministic, derived from the function name."""
+    return f"{_FUNCTIONS_META_BUFFER_PREFIX}{_sanitize_buffer_name(function_name)}.json"
 
 
 # -------------------------------------------------------------------------------------------------------------------- #
@@ -430,7 +442,7 @@ class FunctionManager(BufferManager, AgenticObject):
         # Seed the function manager documentation buffer.
         self._create_buffer(_FUNCTION_MANAGER_DOC_BUFFER, text=_FUNCTION_MANAGER_DOC)
 
-    async def register_function(self, callable: Callable, name: str | None = None) -> dict[str, Any]:
+    async def register_function(self, callable: Callable, name: str | None = None, dependencies: list[str] | None = None) -> dict[str, Any]:
         """Create a ManagedCallable and register it in the functions registry."""
         # Derive the function name from the callable when not provided.
         if name is None:
@@ -440,8 +452,15 @@ class FunctionManager(BufferManager, AgenticObject):
         if name in self._callables:
             return {"ok": False, "error": f"function '{name}' already registered"}
 
-        # Create the wrapper and store it in the registry.
+        # Create the wrapper -- registry mutation waits until the meta buffer is committed.
         wrapper = ManagedCallable(self, name, callable)
+
+        # Create or overwrite the function's meta buffer -- the declared dependencies become its depends_on.
+        meta_result = await self._write_function_meta_buffer(wrapper, dependencies)
+        if not meta_result.get("ok"):
+            return meta_result
+
+        # Store the wrapper in the registry.
         self._callables[name] = wrapper
 
         # Notify the system that a new callable was registered.
@@ -449,7 +468,7 @@ class FunctionManager(BufferManager, AgenticObject):
 
         return {"ok": True}
 
-    async def update_registered_function(self, callable: Callable, name: str | None = None) -> dict[str, Any]:
+    async def update_registered_function(self, callable: Callable, name: str | None = None, dependencies: list[str] | None = None) -> dict[str, Any]:
         """Replace the wrapper for an existing function with a new callable."""
         # Derive the function name from the callable when not provided.
         if name is None:
@@ -475,6 +494,11 @@ class FunctionManager(BufferManager, AgenticObject):
         wrapper._update_callable(callable)
         await _update_callable_list(self, wrapper)
 
+        # Refresh the function's meta buffer -- signature and doc may have changed, and the declared dependencies replace its depends_on.
+        meta_result = await self._write_function_meta_buffer(wrapper, dependencies)
+        if not meta_result.get("ok"):
+            return meta_result
+
         return {"ok": True}
 
     async def unregister_function(self, name: str) -> dict[str, Any]:
@@ -490,6 +514,14 @@ class FunctionManager(BufferManager, AgenticObject):
         if wrapper._reference_count > 0:
             return {"ok": False, "error": f"function '{name}' has active references"}
 
+        # Drop the function's meta buffer before the registry removal -- a failed drop leaves the registration intact for a retry.
+        # A missing meta buffer is tolerated -- functions registered before meta buffers existed have none.
+        meta_buffer = self.get_buffer(_meta_buffer_name(name))
+        if meta_buffer is not None:
+            drop_result = await self.drop_buffer(_meta_buffer_name(name))
+            if not isinstance(drop_result, dict) or not drop_result.get("ok"):
+                return {"ok": False, "error": f"failed to drop the meta buffer '{_meta_buffer_name(name)}': {drop_result.get('error', 'unknown')}"}
+
         # Remove the wrapper from the callables registry.
         del self._callables[name]
 
@@ -497,6 +529,27 @@ class FunctionManager(BufferManager, AgenticObject):
         await _remove_callable_from_list(self, wrapper)
 
         return {"ok": True}
+
+    async def _write_function_meta_buffer(self, wrapper: ManagedCallable, dependencies: list[str] | None) -> dict[str, Any]:
+        """Create or overwrite the function's meta buffer, materializing the declared dependencies into its depends_on."""
+        # Serialize the function's descriptive payload.
+        meta_config = {
+            "name": wrapper.__name__,
+            "doc": wrapper.__doc__,
+            "module": wrapper.__module__,
+            "qualname": wrapper.__qualname__,
+            "signature": str(wrapper.__signature__),
+        }
+
+        # Create or overwrite the meta buffer through the full implementation -- the declared dependencies seed the operation's declaration channel.
+        return await _create_buffer_implementation(
+            self,
+            _meta_buffer_name(wrapper.__name__),
+            json.dumps(meta_config, indent=2),
+            True,
+            None,
+            dependencies,
+        )
 
     def acquire_function(self, name: str) -> CallableRef | dict[str, Any]:
         """Return a CallableRef for the named function, creating it if needed."""
@@ -514,6 +567,7 @@ class FunctionManager(BufferManager, AgenticObject):
         callable: Callable,
         short_description: str = "",
         long_description: str = "",
+        dependencies: list[str] | None = None,
     ) -> dict[str, Any]:
         # Guard: reject duplicate names outright -- the namespace is flat and must stay unique.
         # Overwrite the docstring when a long description is available.
@@ -521,7 +575,7 @@ class FunctionManager(BufferManager, AgenticObject):
             callable.__doc__ = long_description
 
         # Delegate to register_function.
-        return await self.register_function(callable, name)
+        return await self.register_function(callable, name, dependencies)
 
     @tool
     async def drop_function(self, name: str) -> dict[str, Any]:

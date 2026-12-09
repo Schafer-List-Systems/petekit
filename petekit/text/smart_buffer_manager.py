@@ -14,11 +14,12 @@ from .buffer_manager import (
     BufferManager,
     HookPoint,
 )
-from .action import PERSISTENT_THREAD_ID_FIELD, ensure_action_doc, fire_action, validate_and_prepare_action_config
+from .action import PERSISTENT_THREAD_ID_FIELD, action_dependencies, ensure_action_doc, fire_action, validate_and_prepare_action_config
 from .option_buffer_manager import (
     OptionBufferManager,
     _origin_name_from_option_buffer_name,
     _option_type_from_option_buffer_name,
+    _read_option_buffer_config,
 )
 
 from petekit.function.function_caller import FunctionCaller
@@ -512,6 +513,23 @@ async def after_drop_origin_buffer(
         buffer_manager.drop_buffer(option_name)
 
 
+def _declare_hook_dependencies(
+    smart_buffer_manager: Any,
+    option_buffer: Buffer,
+    args: dict[str, Any],
+) -> None:
+    """Declare the hook buffer's action function dependencies on the shared args -- the buffer manager materializes them into the entry's depends_on."""
+    # Read the hook config -- an unreadable config declares nothing.
+    config = _read_option_buffer_config(smart_buffer_manager, option_buffer.name)
+    if config is None:
+        return
+
+    # Declare the meta buffers of the action's functions -- the guard resolves them by name, so their meta buffers must restore first.
+    hook_action = config.get("action")
+    if hook_action:
+        args.setdefault("dependencies", []).extend(action_dependencies(hook_action))
+
+
 async def after_update_option_buffer(
     smart_buffer_manager: Any,
     old_option_buffer: Buffer | None,
@@ -530,6 +548,10 @@ async def after_update_option_buffer(
     if option_type is None:
         await smart_buffer_manager.log("smart_buffer_manager", "error", f"'{option_buffer_name}' is not a smart option buffer")
         return
+
+    # Declare the hook's action function dependencies -- a drop declares nothing, its entry dies with the buffer.
+    if new_option_buffer is not None:
+        _declare_hook_dependencies(smart_buffer_manager, new_option_buffer, args)
 
     # Resolve the origin name from the option buffer name.
     origin_name = _origin_name_from_option_buffer_name(option_buffer_name)
@@ -582,8 +604,8 @@ async def after_create_option_buffer(
         after_drop_origin_buffer,
     )
 
-    # Seed the initial hooks from the option buffer.
-    await after_update_option_buffer(buffer_manager, None, option_buffer, {})
+    # Seed the initial hooks from the option buffer -- the real args flow through, so the declaration channel reaches the create operation.
+    await after_update_option_buffer(buffer_manager, None, option_buffer, args)
 
 
 # -------------------------------------------------------------------------------------------------------------------- #

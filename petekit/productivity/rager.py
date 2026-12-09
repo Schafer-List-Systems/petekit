@@ -14,7 +14,7 @@ from typing import Any
 from peteos.oap.agentic_object import AgenticObject
 
 from petekit.log.logohr import Logohr
-from petekit.text.buffer_manager import AfterBufferDropped, AfterUpdateBuffer, Buffer, BufferManager, HookPoint
+from petekit.text.buffer_manager import AfterBufferDropped, AfterUpdateBuffer, Buffer, BufferManager, HookPoint, _create_buffer_implementation
 
 
 _logger = logging.getLogger("rager")
@@ -1096,10 +1096,13 @@ async def _write_index_status(rager: RAGer, rag_index: RAGIndex) -> None:
     if status_buffer is None:
         _logger.error(f"[_write_index_status] index '{rag_index.name}' has no usable config buffer name")
         return
-    create_result = await rager.create_buffer(
+    create_result = await _create_buffer_implementation(
+        rager,
         status_buffer,
-        text=json.dumps(status, indent=2),
-        overwrite=True,
+        json.dumps(status, indent=2),
+        True,
+        None,
+        [config_buffer_name],
     )
     if not create_result.get("ok", False):
         _logger.error(
@@ -1779,6 +1782,15 @@ async def _after_update_query(
         await rager.log("rager", "error", f"the query buffer '{query_buffer_name}' has a malformed name")
         return
 
+    # Declare the index config as the query's dependency -- the query executes
+    # against the index the config creates, so the config must restore first.
+    # Declared before the index-active check: the edge is needed exactly when
+    # the config has not been processed yet.
+    name_match = _RAGER_NAME_RE.match(query_buffer_name)
+    if name_match is not None:
+        config_buffer_name = query_buffer_name[: name_match.start("qkind")] + "config"
+        args.setdefault("dependencies", []).append(config_buffer_name)
+
     # Load the query dictionary from the query buffer and config.
     query_dict = _get_query_dict(rager, query_buffer_name)
     if query_dict is None:
@@ -1804,7 +1816,14 @@ async def _after_update_query(
             await _write_index_status(rager, rag_index)
 
         # Refresh the result buffer.
-        create_result = await rager.create_buffer(result_buffer_name, "", overwrite=True)
+        create_result = await _create_buffer_implementation(
+            rager,
+            result_buffer_name,
+            "",
+            True,
+            None,
+            [query_buffer_name],
+        )
         if not create_result.get("ok", False):
             _logger.error(
                 f"[RAGer] failed to create result buffer '{result_buffer_name}': "
@@ -1836,7 +1855,14 @@ async def _after_update_query(
     results_str = json.dumps(results, indent=2, ensure_ascii=False)
 
     # Refresh the result buffer
-    create_result = await rager.create_buffer(result_buffer_name, results_str, overwrite=True)
+    create_result = await _create_buffer_implementation(
+        rager,
+        result_buffer_name,
+        results_str,
+        True,
+        None,
+        [query_buffer_name],
+    )
     if not create_result.get("ok", False):
         _logger.error(
             f"[RAGer] failed to create result buffer '{result_buffer_name}': "
@@ -1969,10 +1995,13 @@ def _make_after_update_buffer(
             if result_buffer_name is None:
                 _logger.warning(f"[_after_update_buffer] query buffer '{query_buffer_name}' has a malformed name")
                 continue
-            create_result = await rager.create_buffer(
+            create_result = await _create_buffer_implementation(
+                rager,
                 result_buffer_name,
-                text=json.dumps(current_results, indent=2, ensure_ascii=False),
-                overwrite=True,
+                json.dumps(current_results, indent=2, ensure_ascii=False),
+                True,
+                None,
+                [query_buffer_name],
             )
             if not create_result.get("ok", False):
                 _logger.error(
@@ -2125,10 +2154,13 @@ async def _before_read_result(
         return None
 
     # Write the results JSON to the result buffer.
-    write_result = await rager.create_buffer(
+    write_result = await _create_buffer_implementation(
+        rager,
         result_buffer_name,
-        text=json.dumps(query_result.get("results", []), indent=2, ensure_ascii=False),
-        overwrite=True,
+        json.dumps(query_result.get("results", []), indent=2, ensure_ascii=False),
+        True,
+        None,
+        [query_buffer_name],
     )
     if not write_result.get("ok"):
         _logger.error(

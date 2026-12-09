@@ -18,6 +18,7 @@ from peteos.oap.agentic_object import AgenticObject
 from petekit.function.function_caller import FunctionCaller
 from petekit.text.buffer_manager import Buffer, BufferManager, HookPoint
 from petekit.text.action import (
+    action_dependencies,
     ensure_action_doc,
     fire_action,
     log_agent_error,
@@ -945,6 +946,43 @@ async def _after_update_content_buffer(
 # the AFTER hook registers content-buffer hooks and sends create_card to browsers.
 
 
+def _dashboard_buffer_names_for_server_ids(dashboarder: Dashboarder, server_ids: list[str]) -> list[str]:
+    """Map dashboard server IDs to the [dashboard] option buffer names declaring them, in server order, skipping IDs without a buffer."""
+    # Index every dashboard option buffer by its configured dashboard ID -- the ID is persisted in the config even when it was generated.
+    buffer_names_by_id: dict[str, str] = {}
+    for name, buffer in dashboarder.list_buffers().items():
+        # Skip buffers that are not dashboard option buffers.
+        if not re.fullmatch(_DASHBOARD_SERVER_OPTION_BUFFER_PATTERN, name):
+            continue
+
+        # Parse the dashboard config and index it by its ID -- unreadable configs cannot declare a dependency.
+        config = _parse_card_config(buffer)
+        if config is not None and isinstance(config.get("id"), str):
+            buffer_names_by_id[config["id"]] = name
+
+    # Resolve the requested server IDs in order -- unknown IDs contribute nothing, and duplicates collapse.
+    resolved: list[str] = []
+    for server_id in server_ids:
+        buffer_name = buffer_names_by_id.get(server_id)
+        if buffer_name is not None and buffer_name not in resolved:
+            resolved.append(buffer_name)
+    return resolved
+
+
+def _declare_card_dependencies(dashboarder: Dashboarder, config: dict[str, Any], args: dict[str, Any]) -> None:
+    """Declare the card's dashboard, template, and on_click function dependencies on the shared args -- the buffer manager materializes them into the entry's depends_on."""
+    # Declare each referenced dashboard buffer -- the restore's topological order then restores dashboards before their cards.
+    args.setdefault("dependencies", []).extend(_dashboard_buffer_names_for_server_ids(dashboarder, config.get("servers", [])))
+
+    # Declare the card's template buffer -- the card renders its HTML shell from it and registers its refresh and drop-guard hooks on it.
+    args.setdefault("dependencies", []).append(config["template"])
+
+    # Declare the meta buffers of the on_click functions -- the guard resolves them by name, so their meta buffers must restore first.
+    on_click = config.get("on_click")
+    if on_click:
+        args.setdefault("dependencies", []).extend(action_dependencies(on_click))
+
+
 def _before_create_dashboard_card(
     dashboarder: Dashboarder,
     option_buffer: Buffer,
@@ -1058,6 +1096,9 @@ async def _after_create_dashboard_card(
     # Guard that the required card ID and template name are present.
     if not card_id or not template_name:
         return
+
+    # Declare the card's dependencies -- the accumulated list replaces the entry's depends_on.
+    _declare_card_dependencies(dashboarder, config, args)
 
     # Resolve the template buffer to register the card hooks on it.
     template_buffer = dashboarder.get_buffer(template_name)
@@ -1230,6 +1271,9 @@ async def _after_update_dashboard_card(
     # Guard that the new identity is complete -- enforced by the before hook.
     if not new_id:
         return
+
+    # Declare the card's dependencies for the new config -- the accumulated list replaces the entry's depends_on.
+    _declare_card_dependencies(dashboarder, new_config, args)
 
     # Unregister the old identity everywhere it no longer applies and tell
     # the browsers to tear the stale card layer down.

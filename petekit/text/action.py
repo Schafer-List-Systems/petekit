@@ -20,6 +20,7 @@ from .buffer_manager import (
     Buffer,
     _over_size_hint,
 )
+from petekit.function.function_manager import _meta_buffer_name
 
 if TYPE_CHECKING:
     from .buffer_manager import BufferManager
@@ -303,6 +304,36 @@ def validate_and_prepare_action_config(
         return verify_action_signature(option_buffer_manager, action, context_types)
 
     return None
+
+
+def action_dependencies(action: dict | list[dict]) -> list[str]:
+    """Collect the meta buffer names of every custom function an action config references.
+
+    Built-in actions depend on nothing beyond the config buffer they fire
+    against -- only custom function references resolve to a dependency, by
+    the FunctionManager's meta buffer naming convention. The result is
+    deduplicated in encounter order.
+    """
+    # A list of actions is processed in order -- one dependency list per entry.
+    if isinstance(action, list):
+        dependencies: list[str] = []
+        for entry in action:
+            for name in action_dependencies(entry):
+                if name not in dependencies:
+                    dependencies.append(name)
+        return dependencies
+
+    # Anything that is not an action dict contributes nothing.
+    if not isinstance(action, dict):
+        return []
+
+    # Built-in actions are dispatched by the machinery itself -- nothing to declare.
+    action_name = action.get("name")
+    if not isinstance(action_name, str) or action_name in BUILT_IN_ACTIONS:
+        return []
+
+    # Resolve the function reference to its meta buffer -- the buffer whose restoration registers the function.
+    return [_meta_buffer_name(action_name)]
 
 
 async def _do_notify(
