@@ -62,7 +62,7 @@ alert     Severity threshold that notifies the agent when an entry at or above
           recorded error notifies the agent that caused it.
 thread    Optional persistent thread id that alerts are delivered to. Default:
           the thread that caused the entry.
-terminal  When true, entries are also mirrored to the terminal. Default: false.
+terminal  When true, entries are also mirrored to the terminal. Default: true.
 
 ### Retention
 

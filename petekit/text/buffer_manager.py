@@ -8,8 +8,11 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
+from typing import Awaitable
+from typing import Callable
 from typing import Literal
 
 from .buffer import (
@@ -29,11 +32,14 @@ from .buffer import (
 )
 
 
+from .buffer_event_engine import BufferEventEngine
+
 from peteos.oap.agentic_object import AgenticObject
 from peteos import tool
 from peteos.oap.decorators import sandbox
 from peteos.utils.atomic import atomic_write_text
-from watchdog.events import FileMovedEvent
+from petekit.utils.kahn import kahn_order_dependencies
+from watchdog.events import FileDeletedEvent, FileMovedEvent
 from peteos.engine import Runner
 from peteos.utils import get_logger
 from peteos.utils.watchdog import Watchdog
@@ -290,49 +296,12 @@ def _get_persistence_manifest(bm: BufferManager) -> Path:
     return bm.instance_dir / "buffer_manager.json"
 
 
-def _kahn_order_dependencies(nodes: dict[str, dict[str, Any]], edges: dict[str, set[str]], tag: str) -> list[tuple[str, dict[str, Any]]]:
-    """Order the nodes so every buffer follows its declared dependencies.
-
-    Returns (name, meta) pairs in emission order -- a buffer is emitted once
-    every dependency in its edge set has been emitted, and equal-timestamp
-    ties resolve oldest first like the previous stable sort. Unsatisfiable
-    remainders drain last with a loud log. Shared by the main restore pass
-    and the second pass over rejected buffers.
-    """
-    # Track the emission state across the ordering rounds.
-    emitted: set[str] = set()
-    pending = dict(nodes)
-    ordered: list[tuple[str, dict[str, Any]]] = []
-
-    # Round the emission until every node is ordered or drained.
-    while pending:
-        # Emit the ready buffers oldest first -- timestamps resolve ambiguity, and buffers without declarations fall back to pure created_at order.
-        ready = sorted(
-            (name for name in pending if edges[name] <= emitted),
-            key=lambda name: nodes[name]["created_at"],
-        )
-
-        # Drain unsatisfiable remainders last, oldest first -- stale edges and declared cycles can never become ready.
-        if not ready:
-            logging.warning(
-                f"[{tag}] dependency drain: {len(pending)} buffers with "
-                f"unsatisfiable or cyclic dependencies restored last: {sorted(pending)[:10]}"
-            )
-            for name in sorted(pending, key=lambda n: nodes[n]["created_at"]):
-                ordered.append((name, nodes[name]))
-            pending.clear()
-            break
-
-        # Emit the ready buffers -- each emission unlocks whatever was waiting on it.
-        for name in ready:
-            del pending[name]
-            emitted.add(name)
-            ordered.append((name, nodes[name]))
-
-    return ordered
-
-
-async def _attempt_buffer_restore(bm: BufferManager, name: str, meta: dict[str, Any], tag: str) -> tuple[bool, dict[str, Any] | None]:
+async def _attempt_buffer_restore(
+    bm: BufferManager,
+    name: str,
+    meta: dict[str, Any],
+    tag: str,
+) -> tuple[bool, dict[str, Any] | None]:
     """Attempt to restore one buffer from its manifest entry and content file.
 
     Returns (restored, failure) -- restored is True when the buffer exists in
@@ -377,6 +346,118 @@ async def _attempt_buffer_restore(bm: BufferManager, name: str, meta: dict[str, 
     return True, None
 
 
+async def _two_pass_processing(
+    nodes: dict[str, dict[str, Any]],
+    edges: dict[str, set[str]],
+    attempt: Callable[[str, dict[str, Any]], Awaitable[tuple[bool, dict[str, Any] | None]]],
+    tag: str,
+    retry_note: str,
+) -> int:
+    """This function processes items in the order defined by the dependencies also provided to the function.
+
+    Processing an item may fail because a dependency is missing or for other
+    reasons -- and a failure may reveal dependencies that were not provided
+    upfront, because they only become known while the items are being
+    processed. That is what the second pass is for: failures that report
+    their missing dependencies are attempted again once those dependencies
+    have been processed.
+
+    Returns the number of items that ended up successfully processed.
+    """
+    # Order by Kahn's algorithm -- a buffer is emitted once every declared dependency
+    # has been emitted, and equal-timestamp ties resolve by manifest order like the
+    # previous stable sort.
+    order = kahn_order_dependencies(nodes, edges, tag)
+
+    # Track the resolutions for the caller's summary.
+    resolved_count = 0
+
+    # Pass 1 -- attempt in dependency order, collecting rejections that reported a
+    # requirement set; plain failures carry no ordering information.
+    rejected: dict[str, list[str]] = {}
+    for name, meta in order:
+        resolved, failure = await attempt(name, meta)
+
+        # Count the resolved attempts toward the caller's summary.
+        if resolved:
+            resolved_count += 1
+            continue
+
+        # Pass over skips and raised exceptions -- neither carries a report to queue.
+        if failure is None:
+            continue
+
+        # Queue the rejection when it reported a requirement set.
+        required = failure.get("required_dependencies")
+        if isinstance(required, list) and required:
+            rejected[name] = required
+
+    # Re-attempt the rejected buffers once the first pass left some behind.
+    if rejected:
+        # Collect the rejected nodes for the second pass.
+        rejected_nodes = {name: nodes[name] for name in rejected}
+
+        # Keep only the edges among the rejected -- a dependency outside the set was
+        # satisfied by pass 1 or never rejected.
+        rejected_edges = {
+            name: set(dependencies) & set(rejected)
+            for name, dependencies in rejected.items()
+        }
+
+        # Announce the second pass -- the first pass left rejections behind.
+        _logger.info(
+            f"[{tag}] second pass: re-attempting {len(rejected)} rejected buffers "
+            f"in reported-dependency order"
+        )
+
+        # Track the second-pass resolutions.
+        resolved = 0
+
+        # Re-attempt in rounds until a round resolves nothing -- resolving one buffer
+        # can materialize another's requirement (a started dashboard server, a
+        # registered function), so a buffer rejected in one round may resolve in the
+        # next. The loop is bounded: pending shrinks with every productive round, so
+        # at most len(rejected) rounds run.
+        pending = set(rejected)
+        rounds = 0
+        while pending:
+            # Order the pending re-attempts by the requirements that are still pending.
+            round_order = kahn_order_dependencies(
+                {name: rejected_nodes[name] for name in pending},
+                {name: rejected_edges[name] & pending for name in pending},
+                f"{tag}/second-pass",
+            )
+            rounds += 1
+
+            # Re-attempt every pending buffer in reported-dependency order.
+            round_resolved = 0
+            for name, meta in round_order:
+                resolved_attempt, _ = await attempt(name, meta)
+
+                # Retire the buffer when it resolved -- it no longer pends.
+                if resolved_attempt:
+                    pending.discard(name)
+                    resolved += 1
+                    resolved_count += 1
+                    round_resolved += 1
+
+            # Stop when a round resolved nothing -- the remainder is blocked on state
+            # the batch cannot create.
+            if round_resolved == 0:
+                break
+
+        # Summarize the second pass and its rounds -- the note only tells the retry
+        # story when a remainder exists; a full resolution must not claim one.
+        remainder_note = f" -- {retry_note}" if resolved < len(rejected) else ""
+        round_word = "round" if rounds == 1 else "rounds"
+        _logger.info(
+            f"[{tag}] second pass resolved {resolved}/{len(rejected)} rejected buffers "
+            f"in {rounds} {round_word}{remainder_note}"
+        )
+
+    return resolved_count
+
+
 async def _restore_create_buffers(self: BufferManager) -> None:
     """Restore hook: re-creates buffers from persisted state after instance restoration.
 
@@ -414,70 +495,20 @@ async def _restore_create_buffers(self: BufferManager) -> None:
         declared = meta.get("depends_on")
         edges[name] = set(declared) if isinstance(declared, list) else set()
 
-    # Order by Kahn's algorithm -- a buffer is emitted once every declared dependency has been emitted, and equal-timestamp ties resolve by manifest order like the previous stable sort.
-    restore_order = _kahn_order_dependencies(nodes, edges, "_restore_create_buffers")
-
     # Restore each buffer from its manifest -- oldest first. The per-buffer persists
     # update the in-memory manifest; the file write is deferred to once after the
     # loops -- an O(n) manifest write per creation is O(n^2) overall.
     self._defer_manifest_write = True
     try:
-        # Track the totals for the completion log.
-        total_manifest_entries = len(restore_order)
-        restored_count = 0
-
-        # Collect the buffers rejected with a reported requirement set.
-        rejected: dict[str, list[str]] = {}
-
-        # Restore every buffer in declared-dependency order.
-        for name, meta in restore_order:
-            restored, failure = await _attempt_buffer_restore(self, name, meta, "_restore_create_buffers")
-
-            # Count the restored buffers toward the completion log.
-            if restored:
-                restored_count += 1
-                continue
-
-            # Pass over skips and raised exceptions -- neither carries a report to queue.
-            if failure is None:
-                continue
-
-            # Queue the rejection when it reported a requirement set.
-            required = failure.get("required_dependencies")
-            if isinstance(required, list) and required:
-                rejected[name] = required
-
-        # Re-attempt the rejected buffers once the first pass left some behind.
-        if rejected:
-            # Collect the rejected buffers' manifest entries.
-            rejected_nodes = {name: self._buffer_manifest[name] for name in rejected}
-
-            # Keep only the edges among the rejected -- a dependency outside the set was satisfied by pass 1 or never rejected.
-            rejected_edges = {
-                name: set(dependencies) & set(rejected)
-                for name, dependencies in rejected.items()
-            }
-
-            # Order the re-attempts by the reported requirements.
-            second_order = _kahn_order_dependencies(rejected_nodes, rejected_edges, "_restore_create_buffers/second-pass")
-
-            # Announce the second pass -- the first pass left rejections behind.
-            logging.info(f"[_restore_create_buffers] second pass: re-attempting {len(rejected)} rejected buffers in reported-dependency order")
-
-            # Track the second-pass resolutions.
-            resolved = 0
-
-            # Re-attempt every rejected buffer in reported-dependency order.
-            for name, meta in second_order:
-                restored, _ = await _attempt_buffer_restore(self, name, meta, "_restore_create_buffers/second-pass")
-
-                # Count the resolved buffers toward the second-pass summary.
-                if restored:
-                    resolved += 1
-                    restored_count += 1
-
-            # Summarize the second pass -- the remainder retries on the next boot.
-            logging.info(f"[_restore_create_buffers] second pass resolved {resolved}/{len(rejected)} rejected buffers -- the remainder keep their manifest entries and retry on the next boot")
+        # Attempt the manifest entries in dependency order -- the two-pass driver re-attempts reported rejections once.
+        restored_count = await _two_pass_processing(
+            nodes,
+            edges,
+            partial(_attempt_buffer_restore, self, tag="_restore_create_buffers"),
+            "_restore_create_buffers",
+            "the remainder keep their manifest entries and retry on the next boot",
+        )
+        total_manifest_entries = len(nodes)
     finally:
         self._defer_manifest_write = False
 
@@ -517,64 +548,45 @@ async def _restore_create_buffers(self: BufferManager) -> None:
     if not result.get("ok"):
         raise RuntimeError(f"failed to seed status buffer: {result.get('error', 'unknown')}")
 
-    # Register a watch for created events so disk file creation syncs to a memory buffer.
-    async def _dispatch_created(event: FileSystemEvent) -> None:
-        if event.is_directory:
-            return
-        await _handle_watchdog_created(self, event)
+    # Route every persistence-dir watch through the event engine -- it batches
+    # creation events behind their debounce window and trails the modified and
+    # deleted events after the batch, so a directory copy restores in
+    # dependency order instead of event-arrival order.
 
     # Set up a recursive watch on the persistence directory for created file events.
     await self._watchdog.watch(
         name="buffer_file_created",
         path=_get_persistence_dir(self),
-        callback=_dispatch_created,
+        callback=self._event_engine.submit,
         events={"created"},
         recursive=True,
     )
-
-    # Register a watch for modified events so disk file changes sync to the memory buffer.
-    async def _dispatch_modified(event: FileSystemEvent) -> None:
-        if event.is_directory:
-            return
-        await _handle_watchdog_modified(self, event)
 
     # Set up a recursive watch on the persistence directory for modified file events.
     await self._watchdog.watch(
         name="buffer_file_modified",
         path=_get_persistence_dir(self),
-        callback=_dispatch_modified,
+        callback=self._event_engine.submit,
         events={"modified"},
         recursive=True,
     )
-
-    # Register a watch for deleted events so disk file removal drops the memory buffer.
-    async def _dispatch_deleted(event: FileSystemEvent) -> None:
-        if event.is_directory:
-            return
-        await _handle_watchdog_deleted(self, event)
 
     # Set up a recursive watch on the persistence directory for deleted file events.
     await self._watchdog.watch(
         name="buffer_file_deleted",
         path=_get_persistence_dir(self),
-        callback=_dispatch_deleted,
+        callback=self._event_engine.submit,
         events={"deleted"},
         recursive=True,
     )
 
-    # Register a watch for moved events so atomic writes (tmp swapped onto the
-    # target) are recognized: the moved event is the completion signal for an
-    # atomic write, and it removes the tmp's temporary manifest entry.
-    async def _dispatch_moved(event: FileSystemEvent) -> None:
-        if event.is_directory:
-            return
-        await _handle_watchdog_moved(self, event)
-
-    # Set up a recursive watch on the persistence directory for moved file events.
+    # Set up a recursive watch on the persistence directory for moved file
+    # events -- the moved event is the completion signal for an atomic write,
+    # and the batch removes the tmp's temporary manifest entry.
     await self._watchdog.watch(
         name="buffer_file_moved",
         path=_get_persistence_dir(self),
-        callback=_dispatch_moved,
+        callback=self._event_engine.submit,
         events={"moved"},
         recursive=True,
     )
@@ -712,7 +724,7 @@ async def _handle_watchdog_created(bm: BufferManager, event: FileSystemEvent) ->
     await _sync_file_to_buffer(bm, Path(event.src_path))
 
 
-async def _sync_file_to_buffer(bm: BufferManager, buffer_path: Path) -> None:
+async def _sync_file_to_buffer(bm: BufferManager, buffer_path: Path) -> dict[str, Any] | None:
     """Create a buffer in memory from a file on disk.
 
     Skips when the buffer already exists in memory or a manifest entry exists
@@ -720,19 +732,22 @@ async def _sync_file_to_buffer(bm: BufferManager, buffer_path: Path) -> None:
     an in-flight artifact of an atomic write has nothing left to buffer.
     Rejects files that cannot be read as text -- editor artifacts such as vim
     swap files must not become buffers.
+
+    Returns the create result, or None when the file was skipped -- a skip is
+    not a rejection, so the creation batch's second pass never re-attempts it.
     """
     # Extract the buffer name from the file path -- the file name is the buffer name.
     buffer_name = _buffer_name_from_event_path(str(buffer_path), _get_persistence_dir(bm))
 
     # Skip when the buffer already exists in memory -- no need to recreate it.
     if buffer_name in bm._buffers:
-        return
+        return None
 
     # Skip when a manifest already exists -- this file was likely recreated after
     # a failed create and is not a fresh disk-originated event.
     manifest = _try_read_manifest(bm, buffer_name)
     if manifest is not None:
-        return
+        return None
 
     # Read the file content and timestamps from disk -- the file content becomes
     # the buffer text, the stat timestamps become the buffer created_at/modified_at.
@@ -745,14 +760,14 @@ async def _sync_file_to_buffer(bm: BufferManager, buffer_path: Path) -> None:
         _logger.warning(
             f"[_handle_watchdog_created] file vanished before it could be buffered: {buffer_path}"
         )
-        return
+        return None
 
     # Reject files that cannot be read as UTF-8 text -- editors leave binary
     # artifacts (e.g. vim swap files) in the persistence directory; these must
     # not become buffers.
     if file_text is None:
         _logger.warning(f"[_handle_watchdog_created] rejected non-text file: {buffer_path}")
-        return
+        return None
 
     # Create the buffer in memory, passing the disk timestamps through.
     result = await _create_buffer_implementation(
@@ -764,13 +779,18 @@ async def _sync_file_to_buffer(bm: BufferManager, buffer_path: Path) -> None:
     )
 
     # Report the error when the create was rejected -- the manifest must not be
-    # written so that a future fix to the file can succeed.
+    # written so that a future fix to the file can succeed. The rejection result
+    # travels back to the caller: the creation batch reads the reported
+    # requirements from it for the second pass.
     if isinstance(result, dict) and not result.get("ok", False):
         _logger.error(
             f"[_handle_watchdog_created] failed to create buffer '{buffer_name}': "
             f"{result.get('error', 'unknown')}"
         )
-        return
+        return result
+
+    # Return the create result -- the creation batch's second pass reads a rejection's reported requirements from it.
+    return result
 
 
 async def _handle_watchdog_modified(bm: BufferManager, event: FileSystemEvent) -> None:
@@ -910,23 +930,128 @@ async def _handle_watchdog_deleted(bm: BufferManager, event: FileSystemEvent) ->
         _atomic_write_buffer_file(bm, buffer_path, buffer.get_text())
 
 
-async def _handle_watchdog_moved(bm: BufferManager, event: FileMovedEvent) -> None:
-    """Handle a rename: the tmp is gone, the complete file exists at dest.
+def _drop_temporary_manifest_entry(bm: BufferManager, src_path: str) -> None:
+    """Remove a temporary manifest entry for a moved source -- the artifact is gone.
 
-    A temporary manifest entry for the source has served its purpose and is
-    removed. The destination file is synced into memory like a created file
-    -- its guards skip buffers that are already current in memory.
+    The moved event is the completion signal for an atomic write: the temporary
+    entry marked the in-flight artifact and has served its purpose.
     """
-    # Remove a temporary manifest entry for the source -- the artifact is gone.
-    src_name = _buffer_name_from_event_path(event.src_path, _get_persistence_dir(bm))
+    # Extract the source buffer name and drop its temporary entry.
+    src_name = _buffer_name_from_event_path(src_path, _get_persistence_dir(bm))
     meta = bm._buffer_manifest.get(src_name)
     if meta is not None and meta.get("kind") == "temporary":
         bm._buffer_manifest.pop(src_name, None)
 
-    # The complete file at the destination is synced into memory like a
-    # created file -- its guards skip buffers that are already current.
-    if not event.is_directory:
-        await _sync_file_to_buffer(bm, Path(event.dest_path))
+
+def _ignore_watchdog_event(bm: BufferManager, event: FileSystemEvent) -> bool:
+    """Return True when the event targets a file the manifest marks temporary.
+
+    The manifest is the single source of truth for what is temporary -- the
+    file's name proves nothing. Moved events are never ignored: their source
+    is the tmp name, but the moved event is the atomic write's completion
+    signal that drops the temporary entry and delivers the content to the
+    real buffer, so it is judged by its destination -- which carries no
+    temporary entry and never matches.
+    """
+    # Moved events carry the destination -- ignoring them by their tmp source would swallow the completion signal.
+    if isinstance(event, FileMovedEvent):
+        return False
+
+    # Look the source file up in the manifest -- the temporary marker decides.
+    buffer_name = _buffer_name_from_event_path(event.src_path, _get_persistence_dir(bm))
+    manifest = _try_read_manifest(bm, buffer_name)
+    return manifest is not None and manifest.get("kind") == "temporary"
+
+
+async def _process_creation_batch(bm: BufferManager, events: list[FileSystemEvent]) -> None:
+    """Process one batch of creation-class events in dependency order.
+
+    The engine hands over the creation events that accumulated behind its
+    debounce window -- typically a directory copy. The candidates order by
+    their declared dependencies with disk timestamps breaking ties, and the
+    second pass re-attempts rejections that reported their requirement sets.
+    """
+    # Collect the creation candidates in arrival order -- created paths and moved destinations, deduped by buffer name.
+    candidates: dict[str, Path] = {}
+    for event in events:
+        # A moved event completes an atomic write: its source was only ever a tmp file
+        # -- the temporary manifest entry made the tmp's own events ignorable while it
+        # was written -- so the entry is dropped now that the write is done, and the
+        # event's relevant file is the destination, where the finished content sits.
+        if isinstance(event, FileMovedEvent):
+            _drop_temporary_manifest_entry(bm, event.src_path)
+            path = Path(event.dest_path)
+        else:
+            path = Path(event.src_path)
+
+        # Dedup by buffer name -- the first event for a name wins.
+        buffer_name = _buffer_name_from_event_path(str(path), _get_persistence_dir(bm))
+        candidates.setdefault(buffer_name, path)
+
+    # Build the ordering nodes and edges -- disk timestamps order ties, and existing
+    # manifest entries declare the only known edges.
+    nodes: dict[str, dict[str, Any]] = {}
+    edges: dict[str, set[str]] = {}
+    for buffer_name, path in candidates.items():
+        # Skip vanished files -- nothing to order and nothing to create.
+        try:
+            metadata = _buffer_timestamps_from_disk(path)
+        except FileNotFoundError:
+            continue
+
+        # Declare the node with its disk timestamps -- the sync re-reads them when it attempts the create.
+        nodes[buffer_name] = {**metadata, "path": path}
+
+        # Declare the edges from an existing manifest entry -- a fresh copy carries no
+        # entries, so its first pass orders by disk timestamps alone.
+        manifest = _try_read_manifest(bm, buffer_name)
+        declared = manifest.get("depends_on") if manifest is not None else None
+        edges[buffer_name] = set(declared) if isinstance(declared, list) else set()
+
+    # A dependency already satisfied in memory imposes no ordering. A fellow candidate
+    # orders the batch, and a genuinely missing dependency keeps its edge -- the node
+    # drains and the missing dependency stays visible.
+    for buffer_name, edge_set in edges.items():
+        satisfied = {dep for dep in edge_set if bm.get_buffer(dep) is not None}
+        edge_set -= satisfied
+
+    # Attempt the candidates through the sync path -- the two-pass driver re-attempts reported rejections once.
+    await _two_pass_processing(
+        nodes,
+        edges,
+        partial(_attempt_file_sync, bm),
+        "_process_creation_batch",
+        "the remainder keep their files on disk for a future retry",
+    )
+
+
+async def _attempt_file_sync(bm: BufferManager, name: str, meta: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+    """Attempt one batch candidate through the sync path -- returns (resolved, failure).
+
+    The name is derived inside the sync from the file path -- the parameter
+    exists for the driver's uniform attempt shape. A skip -- already in memory,
+    manifest exists, vanished, or non-text -- resolves with no failure: it is
+    not a rejection, so the second pass never re-attempts it.
+    """
+    # Sync the file through the guards -- the sync path owns the skip semantics and their logging.
+    result = await _sync_file_to_buffer(bm, meta["path"])
+
+    # Map the sync outcome -- only a rejected create carries a failure for the second pass.
+    if result is None or result.get("ok", False):
+        return True, None
+    return False, result
+
+
+async def _process_other(bm: BufferManager, event: FileSystemEvent) -> None:
+    """Process one other-class event -- a modified or deleted file event."""
+    # Route by event class -- the engine guarantees modified and deleted here.
+    if isinstance(event, FileDeletedEvent):
+        await _handle_watchdog_deleted(bm, event)
+        return
+
+    # A modified event syncs the file into memory -- including the re-create
+    # fallback for a buffer that a failed creation left unfixed.
+    await _handle_watchdog_modified(bm, event)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -971,7 +1096,8 @@ def _materialize_dependencies(bm: BufferManager, name: str, args: dict[str, Any]
     if entry is None:
         return
 
-    # Collect the dependencies the hook chain declared -- hooks append while the chain executes, and the accumulated list is authoritative for the operation.
+    # Collect the dependencies the hook chain declared -- hooks append while the
+    # chain executes, and the accumulated list is authoritative for the operation.
     declared = args.get("dependencies") or []
 
     # Skip when the declaration is unchanged -- an O(n) manifest rewrite per operation is O(n^2) overall.
@@ -1032,7 +1158,8 @@ async def _create_buffer_implementation(
         "metadata": metadata,
     }
 
-    # Seed the declared dependencies -- the hooks accumulate into the same list, and materialization replaces the entry's depends_on with it.
+    # Seed the declared dependencies -- the hooks accumulate into the same list, and
+    # materialization replaces the entry's depends_on with it.
     if dependencies:
         create_args["dependencies"] = list(dependencies)
 
@@ -1054,7 +1181,8 @@ async def _create_buffer_implementation(
         # Gate the overwrite through pre-update hooks; a rejection blocks the replacement.
         update_args = {"_op": "create_buffer", "name": name, "text": text, "overwrite": overwrite}
 
-        # Seed the declared dependencies -- the hooks accumulate into the same list, and materialization replaces the entry's depends_on with it.
+        # Seed the declared dependencies -- the hooks accumulate into the same list, and
+        # materialization replaces the entry's depends_on with it.
         if dependencies:
             update_args["dependencies"] = list(dependencies)
 
@@ -1306,6 +1434,15 @@ class BufferManager(AgenticObject):
         # buffer events so the BufferManager can sync disk changes back into memory.
         # Named with the BufferManager's identity so logs are traceable.
         self._watchdog = Watchdog(name=f"BufferManager/{hex(id(self))}")
+
+        # Own the event engine -- it batches creation events behind their debounce
+        # window and trails the modified and deleted events after the batch, so a
+        # directory copy restores in dependency order instead of event-arrival order.
+        self._event_engine = BufferEventEngine(
+            process_creation_batch=partial(_process_creation_batch, self),
+            process_other=partial(_process_other, self),
+            ignore=partial(_ignore_watchdog_event, self),
+        )
 
     def list_buffers(self) -> dict[str, Buffer]:
         return self._buffers

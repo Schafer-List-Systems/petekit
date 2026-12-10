@@ -101,6 +101,9 @@ def _reject_creation_if_origin_missing(
 
     # Reject if the origin buffer does not exist in the manager.
     if buffer_manager.get_buffer(origin_name) is None:
+        # The origin is the requirement: report it on the rejection channel so the
+        # second pass re-attempts this option buffer once the origin exists.
+        args.setdefault("required_dependencies", []).append(origin_name)
         return (
             f"Cannot create option buffer '{buffer.name}': "
             f"origin buffer '{origin_name}' does not exist."

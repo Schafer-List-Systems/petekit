@@ -142,6 +142,9 @@ class TestTerminalMirror:
         )
 
     async def test_terminal_false_does_not_mirror(self, logohr, caplog):
+        await logohr.log("croner", "error", "setup")  # creates the channel
+        await set_option(logohr, "croner", {"terminal": False})
+        caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="logohr.croner"):
             await logohr.log("croner", "error", "quiet")
         # The mirror logger stays silent -- the dropped-alert diagnostic may

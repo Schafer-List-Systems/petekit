@@ -596,14 +596,17 @@ class Buffer:
         hooks: list[tuple[str, BeforeCreateBuffer | BeforeUpdateBuffer | BeforeDropBuffer]],
         hook_args: list[Any],
     ) -> bool | str:
-        """Fire pre-operation hooks in order; return the first rejection.
+        """Fire pre-operation hooks in order; reject with all rejection messages joined when any hook denies.
 
         Update hooks receive (bm, buffer, new_buffer, args). Create and drop hooks
-        receive (bm, buffer, args). If a hook returns a non-None/non-True value, that
-        is a rejection and is returned immediately — the operation is blocked.
-        If a hook is async and raises, the exception propagates directly to the caller.
+        receive (bm, buffer, args). A non-None/non-True return is a rejection. Every
+        hook runs even after a rejection: each validator must report its full
+        requirement set, and silencing later validators would lose the reports the
+        two-pass restoration depends on. An exception is a bug, not a veto -- it
+        propagates directly to the caller.
         """
-        # Fire each hook in order; stop and return the first rejection.
+        # Collect every rejection -- each hook always runs so every validator reports.
+        rejections: list[str] = []
         for hook_name, hook in hooks:
             # Await the hook if it is a coroutine; otherwise invoke it synchronously.
             result = hook(*hook_args)
@@ -611,9 +614,12 @@ class Buffer:
                 result = await result
 
             # Rejection — a non-None, non-True return means the hook denied the operation.
-            # Return it immediately so the operation is blocked without firing remaining hooks.
             if result is not None and result is not True:
-                return result
+                rejections.append(str(result))
+
+        # Block the operation with all messages joined when any hook denied it.
+        if rejections:
+            return "\n\n".join(rejections)
         return True
 
     async def _fire_post_op_hooks(
@@ -645,15 +651,15 @@ class Buffer:
     ) -> bool | str:
         """Fire all hooks for the given hook point.
 
-        Pre-operation hooks (BEFORE_CREATE_BUFFER, BEFORE_UPDATE_BUFFER, BEFORE_DROP_BUFFER) block on first
-        rejection. Post-operation hooks (AFTER_CREATE_BUFFER, AFTER_UPDATE_BUFFER, AFTER_DROP_BUFFER)
-        fire all hooks and log any rejections.
+        Pre-operation hooks (BEFORE_CREATE_BUFFER, BEFORE_UPDATE_BUFFER, BEFORE_DROP_BUFFER) all run and
+        every rejection is collected into one joined message. Post-operation hooks
+        (AFTER_CREATE_BUFFER, AFTER_UPDATE_BUFFER, AFTER_DROP_BUFFER) fire all hooks and log any rejections.
         """
         # Return early if no hooks are registered for this hook point.
         if hook_point not in self._hooks or not self._hooks[hook_point]:
             return True
 
-        # Pre-operation hooks block on first rejection; post-operation hooks fire all and log.
+        # Pre-operation hooks collect every rejection; post-operation hooks fire all and log.
         hook_items = list(self._hooks[hook_point].items())
         pre_op_point = hook_point in (
             HookPoint.BEFORE_CREATE_BUFFER,
@@ -668,7 +674,7 @@ class Buffer:
         else:
             hook_args = [buffer_manager, self, args]
 
-        # Fire pre-op hooks — block on first rejection.
+        # Fire pre-op hooks — every hook runs; rejections are joined into one message.
         if pre_op_point:
             return await self._fire_pre_op_hooks(hook_items, hook_args)
 

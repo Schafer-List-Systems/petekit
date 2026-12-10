@@ -10,11 +10,28 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from watchdog.events import FileCreatedEvent, FileMovedEvent
 
 from peteos.engine import Runner
 
 from petekit import BufferManager
-from petekit.text.buffer_manager import Buffer, BufferEntry, _cluster_lines_to_ranges, _handle_watchdog_created, _handle_watchdog_deleted, _handle_watchdog_modified, _NO_BUFFER_, HookPoint, PatternHook, HookPointRegistry, _persist_buffer, _STATUS_BUFFER, _diff_buffer_name, _restore_create_buffers
+from petekit.text.buffer_manager import (
+    Buffer,
+    BufferEntry,
+    _cluster_lines_to_ranges,
+    _handle_watchdog_created,
+    _handle_watchdog_deleted,
+    _handle_watchdog_modified,
+    _ignore_watchdog_event,
+    _NO_BUFFER_,
+    HookPoint,
+    PatternHook,
+    HookPointRegistry,
+    _persist_buffer,
+    _STATUS_BUFFER,
+    _diff_buffer_name,
+    _restore_create_buffers,
+)
 
 
 @pytest.fixture
@@ -24,6 +41,8 @@ async def bm(tmp_path, monkeypatch):
     monkeypatch.setattr(bm_module, "_persist_buffer", lambda *a, **kw: None)
     bm_instance = BufferManager()
     yield bm_instance
+    # The engine task must not outlive the test's event loop.
+    await bm_instance._event_engine.stop()
     # The Watchdog starts an observer thread with an inotify instance at
     # construction -- stop it or every test leaks one until the limit hits.
     bm_instance._watchdog.stop()
@@ -34,6 +53,8 @@ async def persisted_bm():
     """A BufferManager with real persistence, isolated per test."""
     manager = BufferManager(name=f"test-bm-{uuid.uuid4().hex[:8]}")
     yield manager
+    # The engine task must not outlive the test's event loop.
+    await manager._event_engine.stop()
     manager._watchdog.stop()
     shutil.rmtree(manager.instance_dir, ignore_errors=True)
 
@@ -1126,6 +1147,8 @@ async def bmr():
     """A BufferManager with real persistence and a unique instance dir."""
     manager = BufferManager(name=f"test-bm-{uuid.uuid4().hex[:8]}")
     yield manager
+    # The engine task must not outlive the test's event loop.
+    await manager._event_engine.stop()
     manager._watchdog.stop()
     shutil.rmtree(manager.instance_dir, ignore_errors=True)
 
@@ -1374,6 +1397,28 @@ class TestTemporaryManifestEntries:
             for meta in bm._buffer_manifest.values()
         )
 
+    async def test_ignore_predicate_keys_on_the_temporary_marker(self, persisted_bm):
+        """The engine's ignore predicate consults the manifest: entries marked
+        temporary are ignored, plain entries flow, and moved events are judged
+        by their destination -- the completion signal is never swallowed."""
+        tmp_name = "examples/cells/cell-1.json.0f60ae7e.tmp"
+        persisted_bm._buffer_manifest[tmp_name] = {"kind": "temporary"}
+        tmp_path = persisted_bm.instance_dir / "buffer_manager" / tmp_name
+
+        # The temporary marker decides -- the name proves nothing.
+        assert _ignore_watchdog_event(persisted_bm, FileCreatedEvent(str(tmp_path))) is True
+
+        # A plain manifest entry is not temporary -- the event flows.
+        plain_name = "examples/cells/cell-2.json"
+        persisted_bm._buffer_manifest[plain_name] = {"kind": "buffer"}
+        plain_path = persisted_bm.instance_dir / "buffer_manager" / plain_name
+        assert _ignore_watchdog_event(persisted_bm, FileCreatedEvent(str(plain_path))) is False
+
+        # A moved event is never ignored -- its source is a tmp name, but the
+        # completion signal is judged by its destination.
+        moved = FileMovedEvent(str(tmp_path), str(plain_path))
+        assert _ignore_watchdog_event(persisted_bm, moved) is False
+
 
 class TestWatchdogDeleted:
     """The deleted handler is the disk-to-memory drop path: an external file
@@ -1415,19 +1460,25 @@ class TestWatchdogDeleted:
         assert persisted_bm.get_buffer("guarded") is not None
         assert content_path.read_text() == "keep me"
 
-        # The restore's atomic write registered its tmp file as temporary --
-        # the created event for that tmp cannot materialize a buffer.
+        # The writes registered their tmp files as temporary -- the created
+        # event for a tmp-named file cannot materialize as a buffer while its
+        # entry is marked temporary.
         tmp_names = [
             name for name, meta in persisted_bm._buffer_manifest.items()
             if meta.get("kind") == "temporary"
         ]
-        assert len(tmp_names) == 1
+        assert len(tmp_names) >= 1
+
+        # The temporary-entry guard: a created event for a tmp-named file
+        # whose manifest entry is temporary cannot materialize a buffer.
+        tmp_name = "guarded.0f60ae7e.tmp"
+        persisted_bm._buffer_manifest[tmp_name] = {"kind": "temporary"}
         tmp_event = SimpleNamespace(
-            src_path=str(persisted_bm.instance_dir / "buffer_manager" / tmp_names[0]),
+            src_path=str(persisted_bm.instance_dir / "buffer_manager" / tmp_name),
             is_directory=False,
         )
         await _handle_watchdog_created(persisted_bm, tmp_event)
-        assert persisted_bm.get_buffer(tmp_names[0]) is None
+        assert persisted_bm.get_buffer(tmp_name) is None
 
     async def test_stale_manifest_entry_is_left_to_the_boot_gc(self, persisted_bm):
         """A manifest entry whose buffer and file are both gone has nothing to

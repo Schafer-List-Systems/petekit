@@ -37,7 +37,7 @@ class TestConstruction:
         assert whisperer.get_buffer(DOC_BUFFER) is not None
 
     def test_no_whisperers_registered_initially(self, whisperer):
-        assert whisperer._whisperers == set()
+        assert whisperer._whisperers == {}
 
 
 class TestConfigGuard:

@@ -19,7 +19,6 @@ from .option_buffer_manager import (
     OptionBufferManager,
     _origin_name_from_option_buffer_name,
     _option_type_from_option_buffer_name,
-    _read_option_buffer_config,
 )
 
 from petekit.function.function_caller import FunctionCaller
@@ -526,9 +525,13 @@ def _declare_hook_dependencies(
     key: str = "dependencies",
 ) -> None:
     """Declare the hook buffer's action function dependencies on the shared args -- the buffer manager materializes them into the entry's depends_on."""
-    # Read the hook config -- an unreadable config declares nothing.
-    config = _read_option_buffer_config(smart_buffer_manager, option_buffer.name)
-    if config is None:
+    # Read the hook config from the passed buffer -- during create the buffer is not
+    # yet in the manager, so a lookup by name would miss it and report nothing.
+    try:
+        config = json.loads(option_buffer.get_text())
+    except json.JSONDecodeError:
+        return
+    if not isinstance(config, dict):
         return
 
     # Declare the meta buffers of the action's functions -- the guard resolves them by name, so their meta buffers must restore first.

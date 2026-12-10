@@ -823,9 +823,13 @@ def _declare_job_dependencies(
     # Declare the origin -- the Croner is not an OptionBufferManager, so no other hook declares this edge.
     args.setdefault(key, []).append(origin_name)
 
-    # Read the job config -- an unreadable config declares nothing.
-    job_config = _read_option_buffer_config(croner, option_buffer.name)
-    if job_config is None:
+    # Read the job config from the passed buffer -- during create the buffer is not
+    # yet in the manager, so a lookup by name would miss it and report nothing.
+    try:
+        job_config = json.loads(option_buffer.get_text())
+    except json.JSONDecodeError:
+        return
+    if not isinstance(job_config, dict):
         return
 
     # Declare the meta buffers of the action's functions -- the guard resolves them by name, so their meta buffers must restore first.

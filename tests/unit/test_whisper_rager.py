@@ -49,12 +49,12 @@ class TestQueryRagAction:
 
         assert result is None
 
-    async def test_empty_query_text_returns_empty_string(self, wr):
+    async def test_empty_query_text_returns_none(self, wr):
         action = _action(wr)
 
         result = await action({"content": [{"type": "text", "text": ""}]}, {"index": "ix"})
 
-        assert result == ""
+        assert result is None
 
     async def test_unconfigured_index_returns_none(self, wr):
         action = _action(wr)

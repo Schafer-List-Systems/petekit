@@ -317,24 +317,30 @@ class TestHookRegistration:
 
 class TestHookFiring:
     @pytest.mark.asyncio
-    async def test_pre_op_hooks_block_on_first_rejection(self, buf):
-        # The second hook must NOT fire once the first rejects.
+    async def test_pre_op_hooks_run_all_and_join_rejections(self, buf):
+        # Every hook fires even after a rejection -- silencing later validators
+        # would lose the reports the two-pass restoration depends on.
         fired = []
 
         async def rejecting(bm, buffer, args):
             fired.append("rejecting")
             return "no way"
 
-        def would_have_fired(bm, buffer, args):
-            fired.append("would_have_fired")
+        def allowing(bm, buffer, args):
+            fired.append("allowing")
             return True
 
+        def also_rejecting(bm, buffer, args):
+            fired.append("also_rejecting")
+            return "still no"
+
         buf.register_hook(HookPoint.BEFORE_DROP_BUFFER, "rejecting", rejecting)
-        buf.register_hook(HookPoint.BEFORE_DROP_BUFFER, "after", would_have_fired)
+        buf.register_hook(HookPoint.BEFORE_DROP_BUFFER, "allowing", allowing)
+        buf.register_hook(HookPoint.BEFORE_DROP_BUFFER, "also_rejecting", also_rejecting)
 
         result = await buf._fire_hooks(None, None, HookPoint.BEFORE_DROP_BUFFER, {})
-        assert result == "no way"
-        assert fired == ["rejecting"]
+        assert result == "no way\n\nstill no"
+        assert fired == ["rejecting", "allowing", "also_rejecting"]
 
     @pytest.mark.asyncio
     async def test_pre_op_hooks_pass_true_and_none(self, buf):

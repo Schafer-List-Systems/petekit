@@ -566,7 +566,7 @@ async def _before_create_code_option(
     new_buffer: Buffer,
     args: dict[str, Any],
 ) -> str | None:
-    """BEFORE_UPDATE_BUFFER hook for [python] option buffers -- validate source before mutation."""
+    """BEFORE_CREATE_BUFFER hook for [python] option buffers -- validate source before the buffer is created."""
     # Get the JSON config from the code option buffer.
     config = _get_code_config(new_buffer)
     if isinstance(config, str):
@@ -580,6 +580,9 @@ async def _before_create_code_option(
     # Read the source code from the origin buffer.
     origin_buffer = compiler.get_buffer(origin_name)
     if origin_buffer is None:
+        # The origin is the requirement: report it on the rejection channel so
+        # the second pass re-attempts this buffer once the origin exists.
+        args.setdefault("required_dependencies", []).append(origin_name)
         return f"[_before_update_code_option] origin buffer '{origin_name}' not found"
 
     # Extract the source text -- the function body to be validated.
@@ -628,6 +631,9 @@ async def _before_update_code_option(
     # Read the source code from the origin buffer.
     origin_buffer = compiler.get_buffer(origin_name)
     if origin_buffer is None:
+        # The origin is the requirement: report it on the rejection channel so
+        # the second pass re-attempts this buffer once the origin exists.
+        args.setdefault("required_dependencies", []).append(origin_name)
         return f"[_before_update_code_option] origin buffer '{origin_name}' not found"
 
     # Extract the source text -- the function body to be validated.

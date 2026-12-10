@@ -122,9 +122,10 @@ def _make_rag_query_action(
         # Join the parts into the query text.
         query_text = "\n".join(text_parts)
 
-        # Return early when there is nothing to search.
+        # Return early when there is nothing to search -- None is the
+        # no-context currency, matching the empty-result guard below.
         if not query_text:
-            return ""
+            return None
 
         # Get the query arguments from the action config.
         query_args = action_config.get("query_args", {})
